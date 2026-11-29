@@ -173,3 +173,31 @@ fn field_buttons_are_drawn_where_excel_draws_them_and_can_be_clicked() {
     run(&mut s, "chart.fieldButtons", json!({"all": false}));
     assert_eq!(pivot_field_buttons(&s.doc().unwrap().wb, &pivot_chart(&s)), None);
 }
+
+#[test]
+fn a_japanese_pivot_chart_names_its_table_as_japanese_excel_does() {
+    let mut s = source();
+    s.prefs.language = "ja".into();
+    run(&mut s, "selection.set", json!({"range": "A1"}));
+    let made = run(&mut s, "insert.pivotChart", json!({"source": "Sheet1!$A$1:$C$4", "rows": ["Region"], "values": ["Sales"]}));
+    assert_eq!(made["pivot"], "ピボットテーブル1");
+    assert!(chart_xml(&s).contains("Sheet2!ピボットテーブル1</c:name>"));
+    assert!(pivot_chart(&s).series[0].name.as_deref().is_some_and(|n| n.trim_start_matches('"').starts_with("合計 /")), "the value field is named as Japanese Excel names it");
+}
+
+#[test]
+fn a_pivot_chart_over_an_outer_row_field_caches_its_values() {
+    let mut s = Session::new();
+    s.new_workbook();
+    run(
+        &mut s,
+        "range.setValues",
+        json!({"range": "A1", "values": [["Store", "Month", "Sales"], ["East", "Jan", 10], ["West", "Jan", 20], ["East", "Feb", 30], ["West", "Feb", 40]]}),
+    );
+    run(&mut s, "insert.pivotChart", json!({"source": "Sheet1!$A$1:$C$5", "rows": ["Store", "Month"], "values": ["Sales"]}));
+    let chart = chart_xml(&s);
+    // The categories and values skip the outer field's rows: a union, cached like any reference.
+    assert!(chart.contains("<c:f>(Sheet2!"), "{chart}");
+    assert!(chart.contains("<c:numCache>") && chart.contains("<c:strCache>"), "{chart}");
+    assert!(chart.contains("<c:v>40</c:v>"), "{chart}");
+}

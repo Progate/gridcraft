@@ -487,6 +487,12 @@ impl Prefs {
         if self.japanese() { "集計" } else { "Total" }
     }
 
+    /// The name Excel gives a new PivotTable before its number (`PivotTable1`; ja
+    /// 「ピボットテーブル1」). A PivotChart's `pivotSource` names its table, so it follows.
+    pub fn pivot_table_name(&self) -> &'static str {
+        if self.japanese() { "ピボットテーブル" } else { "PivotTable" }
+    }
+
     /// The text Excel gives a new axis title, in the interface language (軸ラベル in Japanese).
     pub fn axis_title(&self) -> &'static str {
         if self.japanese() { "軸ラベル" } else { "Axis Title" }
@@ -494,7 +500,7 @@ impl Prefs {
 
     /// Whether Excel's own words go in Japanese: the interface language, or a Japanese regional
     /// format where there is no interface (`run --locale ja-JP`).
-    fn japanese(&self) -> bool {
+    pub(crate) fn japanese(&self) -> bool {
         let ja =
             |tag: &str| tag.eq_ignore_ascii_case("ja") || tag.to_ascii_lowercase().starts_with("ja-") || tag.to_ascii_lowercase().starts_with("ja_");
         ja(&self.language) || ja(&self.region)

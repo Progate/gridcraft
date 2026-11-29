@@ -1,5 +1,5 @@
 use super::filters::{Exclusion, ExclusionInput, label_matches, value_exclusions};
-use super::items::{Acc, Captions, FieldItems, Grouping, build_tree, captions, collect_siblings, field_grouping, is_collapsed, item_label};
+use super::items::{Acc, Captions, FieldItems, Grouping, build_tree, collect_siblings, field_grouping, is_collapsed, item_label};
 use super::output::{
     AggMap, ButtonArea, CellKind, ColKind, ColSpec, Ctx, Grid, Line, LineKind, Output, PivotButton, RowKind, ValSrc, caption, data_cols_exceed_sheet,
     flatten_cols,
@@ -624,7 +624,9 @@ fn data_columns(specs: &[ColSpec], has_column_fields: bool, on_rows: bool, value
 
 pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut probe: Option<&mut Probe>) -> Result<Output, String> {
     let fmt_of = |c: usize| src.formats.get(c).cloned().unwrap_or_else(|| "General".into());
-    let cap = captions(wb.region);
+    // The table's language (`PivotTable::lang`, else the region; see `is_ja`), so a table made
+    // with a Japanese interface reads 行ラベル and 総計 whatever the regional format.
+    let cap: &Captions = if super::is_ja(wb, pt) { &super::items::CAPTIONS_JA } else { &super::items::CAPTIONS_EN };
     let rows: Vec<(usize, &PivotField)> = pt.rows.iter().filter_map(|f| src.col(&f.source_col).map(|c| (c, f))).collect();
     let cols: Vec<(usize, &PivotField)> = pt.columns.iter().filter_map(|f| src.col(&f.source_col).map(|c| (c, f))).collect();
     // Value fields: a source column, or a calculated field evaluated on sums (see `pivot_calc`).

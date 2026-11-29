@@ -1347,7 +1347,7 @@ fn a_chart_inserted_from_a_cell_of_the_report_is_a_pivot_chart() {
     s.execute("selection.set", json!({"range": "B5"})).unwrap();
     s.execute("insert.chart", json!({"type": "column"})).unwrap();
     let ch = pivot_chart(&s);
-    assert_eq!(ch.pivot.as_deref(), Some("Sheet2!PivotTable1"), "linked to the PivotTable, as Excel makes it");
+    assert_eq!(ch.pivot.as_deref(), Some("Sheet2!ピボットテーブル1"), "linked to the PivotTable, named as Japanese Excel names it");
     assert_eq!(ch.title.as_deref(), Some("集計"), "Excel's Japanese default title");
     // The recommended-charts path too.
     s.execute("insert.recommendedCharts", json!({})).unwrap();

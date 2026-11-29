@@ -424,6 +424,19 @@ fn ref_target(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<(usize, RangeR
 
 /// Values of a same-workbook reference (`Sheet1!$B$2:$B$9`), row-major.
 pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec<Value>> {
+    // A PivotChart of a report with an outer row field reads the inner items around the outer
+    // field's subtotal rows as a union (`(Sheet2!$B$5:$B$6,Sheet2!$B$8:$B$9)`); without this its
+    // cache was left out and readers that don't recalculate (slide images) drew an empty chart.
+    if let Some(parts) = union_parts(f) {
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend(ref_values(wb, sheet_idx, part)?);
+            if all.len() as u64 > MAX_CACHE {
+                return None;
+            }
+        }
+        return Some(all);
+    }
     let (si, mut range) = ref_target(wb, sheet_idx, f)?;
     let sheet = wb.sheet(si)?;
     // Whole columns/rows: cut the far end at the used range. The start stays put, so point indices keep matching the reference.
@@ -439,6 +452,26 @@ pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec
         return None;
     }
     Some(range.iter().map(|c| sheet.value(c)).collect())
+}
+
+/// The areas of a parenthesised union reference (`(A1:A2,A4:A5)`), split at the commas outside
+/// quoted sheet names; `None` for anything else.
+fn union_parts(f: &str) -> Option<Vec<&str>> {
+    let inner = f.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(inner.get(start..i)?.trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner.get(start..)?.trim());
+    (parts.len() > 1 && parts.iter().all(|p| !p.is_empty() && !p.starts_with('('))).then_some(parts)
 }
 
 fn is_ref(f: &str) -> bool {

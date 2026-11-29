@@ -47,9 +47,9 @@ pub(super) fn source_param(s: &Session, p: &Json) -> Result<String> {
     }
 }
 
-fn next_pivot_name(wb: &Workbook) -> String {
+fn next_pivot_name(wb: &Workbook, prefix: &str) -> String {
     (1..)
-        .map(|n| format!("PivotTable{n}"))
+        .map(|n| format!("{prefix}{n}"))
         .find(|n| !wb.sheets.iter().any(|s| s.pivots.iter().any(|p| p.name.eq_ignore_ascii_case(n))))
         .unwrap_or_default()
 }
@@ -80,7 +80,7 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
             }
             n
         }
-        _ => next_pivot_name(&s.doc()?.wb),
+        _ => next_pivot_name(&s.doc()?.wb, s.prefs.pivot_table_name()),
     };
     let dest = str_param(p, "destination").or_else(|| str_param(p, "location")).unwrap_or("new").trim().to_string();
     // Existing sheet destination: (sheet index, anchor).
@@ -101,7 +101,14 @@ pub(super) fn insert_pivot(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(other("The workbook is protected and cannot be changed."));
     }
     let replace = bool_param(p, "replace").unwrap_or(false);
-    let lang = str_param(p, "lang").unwrap_or_default().to_string();
+    // Excel names the value fields and date groups in its own language (合計 / 売上, 年): with a
+    // Japanese interface (or GRIDCRAFT_LANGUAGE=ja) and no `lang`, the table is a Japanese one
+    // even when the regional format is not ja-JP.
+    let lang = match str_param(p, "lang") {
+        Some(l) => l.to_string(),
+        None if s.prefs.japanese() => "ja".to_string(),
+        None => String::new(),
+    };
     let rows = field_list(p.get("rows"));
     let columns = field_list(p.get("columns"));
     let values = field_list(p.get("values"));

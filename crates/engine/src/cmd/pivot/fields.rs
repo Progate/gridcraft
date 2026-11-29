@@ -102,6 +102,13 @@ fn unique_value_name(pt: &PivotTable, base: &str, except: Option<usize>) -> Stri
     (2..10_000).map(|k| format!("{base}{k}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
+/// Whether a new value field is named in Japanese (合計 / 売上): the table's own language when it
+/// has one (a table made with the Japanese interface is `ja`), else the workbook's region.
+fn japanese_names(pt: &PivotTable, src: &pv::Source) -> bool {
+    let l = pt.lang.to_ascii_lowercase();
+    if l.is_empty() { src.japanese } else { l == "ja" || l.starts_with("ja-") }
+}
+
 fn auto_name(f: PivotFunc, field: &str, japanese: bool) -> String {
     pv::value_name(f, field, japanese)
 }
@@ -147,7 +154,7 @@ pub(super) fn add_to_area(pt: &mut PivotTable, src: &pv::Source, placement: Area
                     }
                     n.to_string()
                 }
-                _ => auto_name(f, &field, src.japanese),
+                _ => auto_name(f, &field, japanese_names(pt, src)),
             };
             let nm = unique_value_name(pt, &base, None);
             let v = PivotValue { source_col: field, func: f, name: nm, show_as: PivotShowAs::Normal, number_format: None };
@@ -616,7 +623,7 @@ pub(super) fn value_settings(s: &mut Session, p: &Json) -> Result<Json> {
             let legacy = cur.func == PivotFunc::CountNumbers && is_auto(&format!("Count Numbers of {}", cur.source_col));
             // A name made in either language follows; the new one is in the workbook's region.
             if is_auto(&auto_name(cur.func, &cur.source_col, false)) || is_auto(&auto_name(cur.func, &cur.source_col, true)) || legacy {
-                v.name = unique_value_name(pt, &auto_name(f, &cur.source_col, src.japanese), Some(i));
+                v.name = unique_value_name(pt, &auto_name(f, &cur.source_col, japanese_names(pt, src)), Some(i));
             }
         }
         if let Some(n) = &name {
