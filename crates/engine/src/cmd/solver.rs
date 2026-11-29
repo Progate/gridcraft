@@ -158,8 +158,17 @@ fn optimise(ev: &mut Evaluator, m: &Model, goal: Goal, x0: &[f64], bounds: Bound
                     if any_int { branch_and_bound(lo, hi, integer, MAX_NODES_LP, gap, &mut relax).0 } else { relax(lo, hi) }
                 }
             },
+            // Excel's GRG Nonlinear solves a linear model to its optimum. The augmented-Lagrangian
+            // search below can stop at the starting point of one whose objective and constraints
+            // are thousands of times the variables (a bakery's profit in yen over loaves: 100, 100,
+            // 100 stayed put where the optimum is 42, 200, 250), so a model that checks out as
+            // linear (`simplex_program`) is solved exactly as Simplex LP would, and only a nonlinear
+            // one goes to `nlp`.
             Method::Grg => {
-                if any_int {
+                if let Ok(SimplexProgram { c, rows, mut work, .. }) = simplex_program(ev, goal, x0) {
+                    let mut relax = |l: &[f64], h: &[f64]| solve_lp(&c, &rows, l, h, &mut work);
+                    if any_int { branch_and_bound(lo, hi, integer, MAX_NODES_LP, gap, &mut relax).0 } else { relax(lo, hi) }
+                } else if any_int {
                     let mut relax = |l: &[f64], h: &[f64]| {
                         let mut start = x0.to_vec();
                         project(&mut start, l, h);

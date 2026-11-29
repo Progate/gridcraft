@@ -1949,3 +1949,44 @@ fn save_model_counts_areas_outside_quoted_sheet_names() {
         assert!(e.contains("one range"), "{name}: {e}");
     }
 }
+
+#[test]
+fn grg_solves_a_linear_model_with_large_coefficients_to_its_optimum() {
+    // A bakery's plan: profit in yen per loaf, kiln minutes and flour grams per loaf, sales caps.
+    // Excel's GRG Nonlinear reaches the LP optimum 42, 200, 250 (profit 66,000) from 100, 100, 100.
+    let mut s = s();
+    set(
+        &mut s,
+        &[
+            ("B4", "250"),
+            ("C4", "1.2"),
+            ("D4", "250"),
+            ("E4", "120"),
+            ("F4", "100"),
+            ("B5", "140"),
+            ("C5", "0.8"),
+            ("D5", "60"),
+            ("E5", "200"),
+            ("F5", "100"),
+            ("B6", "110"),
+            ("C6", "0.6"),
+            ("D6", "70"),
+            ("E6", "250"),
+            ("F6", "100"),
+            ("B8", "=SUMPRODUCT(B4:B6,F4:F6)"),
+            ("B9", "=SUMPRODUCT(C4:C6,F4:F6)"),
+            ("D9", "480"),
+            ("B10", "=SUMPRODUCT(D4:D6,F4:F6)"),
+            ("D10", "40000"),
+        ],
+    );
+    let r = s
+        .execute(
+            "data.solver",
+            json!({"objective": "B8", "goal": "max", "variables": "F4:F6", "constraints": ["B9 <= D9", "B10 <= D10", "F4:F6 <= E4:E6"]}),
+        )
+        .unwrap();
+    assert_eq!(r["model"]["method"], "grg", "{r}");
+    assert!((n(&s, "B8") - 66000.0).abs() < 1e-6, "{r}");
+    assert!((n(&s, "F4") - 42.0).abs() < 1e-6 && (n(&s, "F5") - 200.0).abs() < 1e-6 && (n(&s, "F6") - 250.0).abs() < 1e-6, "{r}");
+}
