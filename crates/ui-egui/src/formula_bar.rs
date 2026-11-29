@@ -299,6 +299,10 @@ fn active_input(app: &SheetApp) -> String {
             .map(|c| crate::formula_locale::display(&c.input_text(), app.ui.language.formula_locale(), &d.wb, d.wb.active_sheet()))
             .unwrap_or_default();
     }
+    // A data table's body shows the table's {=TABLE(row,column)}, not its values, as in Excel.
+    if let Some(t) = sh.what_if_tables.iter().find(|t| t.body().contains(a)) {
+        return t.bar_text();
+    }
     if let Some(c) = sh.cell(a) {
         // A Hidden cell on a protected sheet shows neither its formula nor its Python code.
         if (c.formula.is_some() || c.py.is_some()) && d.wb.styles.get(c.style).protection.hidden && sh.is_protected() {

@@ -262,6 +262,95 @@ fn data_tables() {
     assert!(s.execute("data.dataTable", json!({"range": "L1:N3", "columnInput": "M2"})).is_err());
 }
 
+/// The excel-data-table exercise's shape: price B3, sales B4, profit B6; profit by price down the
+/// left column (one-variable, column input B3).
+fn profit_table() -> Session {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "B3", "values": [[500], [100]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "B6", "input": "=B3*B4-20000"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E2", "input": "=B6"})).unwrap();
+    s.execute("range.setValues", json!({"range": "D3", "values": [[400], [500], [600]]})).unwrap();
+    s.execute("data.dataTable", json!({"range": "D2:E5", "columnInput": "B3"})).unwrap();
+    s
+}
+
+#[test]
+fn data_tables_stay_live_after_their_inputs_change() {
+    let mut s = profit_table();
+    assert_eq!(n(&s, "E3"), 20_000.0);
+    // Changing a premise refills the table, as Excel's {=TABLE()} does.
+    s.execute("cell.set", json!({"cell": "B4", "input": "200"})).unwrap();
+    assert_eq!(n(&s, "E3"), 60_000.0);
+    assert_eq!(n(&s, "E5"), 100_000.0);
+    // So does changing a header value down the left column.
+    s.execute("cell.set", json!({"cell": "D5", "input": "700"})).unwrap();
+    assert_eq!(n(&s, "E5"), 120_000.0);
+    // And what reads the body follows it.
+    s.execute("cell.set", json!({"cell": "G1", "input": "=MAX(E3:E5)"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B4", "input": "100"})).unwrap();
+    assert_eq!(n(&s, "G1"), 50_000.0);
+    // Undo takes the edit and its refilled table back together.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(n(&s, "E5"), 120_000.0);
+}
+
+#[test]
+fn a_data_table_body_cell_cannot_be_changed_alone_but_the_whole_body_can_be_cleared() {
+    let mut s = profit_table();
+    let err = s.execute("cell.set", json!({"cell": "E4", "input": "1"})).unwrap_err();
+    assert_eq!(err.to_string(), "Cannot change part of a data table.");
+    assert_eq!(n(&s, "E4"), 30_000.0);
+    s.execute("edit.clearContents", json!({"range": "E3:E5"})).unwrap();
+    assert!(s.doc().unwrap().wb.sheet(0).unwrap().what_if_tables.is_empty());
+    // With the table gone, the cells are ordinary again.
+    s.execute("cell.set", json!({"cell": "E4", "input": "1"})).unwrap();
+    s.execute("cell.set", json!({"cell": "B4", "input": "300"})).unwrap();
+    assert_eq!(n(&s, "E4"), 1.0);
+}
+
+#[test]
+fn a_data_table_moves_with_inserted_rows_and_survives_a_save() {
+    let mut s = profit_table();
+    s.execute("home.insertRows", json!({"rows": "1:1"})).unwrap();
+    let t = s.doc().unwrap().wb.sheet(0).unwrap().what_if_tables[0];
+    assert_eq!(t.range.a1(), "D3:E6");
+    assert_eq!(t.col_input.map(|c| c.a1()), Some("B4".to_string()));
+    assert_eq!(t.bar_text(), "{=TABLE(,B4)}");
+    crate::tests::reopen(&mut s);
+    let t = s.doc().unwrap().wb.sheet(0).unwrap().what_if_tables[0];
+    assert_eq!((t.range.a1(), t.row_input, t.col_input.map(|c| c.a1())), ("D3:E6".to_string(), None, Some("B4".to_string())));
+    s.execute("cell.set", json!({"cell": "B5", "input": "200"})).unwrap();
+    assert_eq!(n(&s, "E6"), 100_000.0);
+}
+
+#[test]
+fn two_variable_and_row_tables_survive_a_save() {
+    let mut s = s();
+    s.execute("range.setValues", json!({"range": "B1", "values": [[0.05], [1000]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "L1", "input": "=B2*(1+B1)"})).unwrap();
+    s.execute("range.setValues", json!({"range": "M1", "values": [[0.5, 1]]})).unwrap();
+    s.execute("range.setValues", json!({"range": "L2", "values": [[10], [20]]})).unwrap();
+    s.execute("data.dataTable", json!({"range": "L1:N3", "rowInput": "B1", "columnInput": "B2"})).unwrap();
+    s.execute("range.setValues", json!({"range": "H2", "values": [[0.1, 0.2]]})).unwrap();
+    s.execute("cell.set", json!({"cell": "G3", "input": "=B2*(1+B1)"})).unwrap();
+    s.execute("data.dataTable", json!({"range": "G2:I3", "rowInput": "B1"})).unwrap();
+    crate::tests::reopen(&mut s);
+    let tables = s.doc().unwrap().wb.sheet(0).unwrap().what_if_tables.clone();
+    let texts: Vec<String> = tables.iter().map(|t| t.bar_text()).collect();
+    assert!(texts.contains(&"{=TABLE(B1,B2)}".to_string()) && texts.contains(&"{=TABLE(B1,)}".to_string()), "{texts:?}");
+    s.execute("cell.set", json!({"cell": "B2", "input": "2000"})).unwrap();
+    assert_eq!(n(&s, "N3"), 40.0);
+    assert!((n(&s, "I3") - 2400.0).abs() < 1e-9);
+}
+
+#[test]
+fn data_table_inputs_must_be_on_the_table_sheet() {
+    let mut s = profit_table();
+    s.execute("home.insertSheet", json!({})).unwrap();
+    let err = s.execute("data.dataTable", json!({"range": "D2:E5", "columnInput": "Sheet1!B3"})).unwrap_err();
+    assert_eq!(err.to_string(), "Input cell reference is not valid.");
+}
+
 #[test]
 fn advanced_filter_in_place_and_copy() {
     let mut s = s();

@@ -489,6 +489,9 @@ pub struct Ctx<'a> {
     /// The structural edits the command made, in order (the sheet's name, the edit), as
     /// references were rewritten for them.
     pub edits: Vec<(String, gridcraft_formula::adjust::Edit)>,
+    /// The command wrote a data table's body itself (What-If Analysis ▸ Data Table), so the
+    /// body's cells aren't refused as edits of part of a data table.
+    pub what_if_write: bool,
 }
 
 pub(crate) fn edit<R>(s: &mut Session, f: impl FnOnce(&mut Ctx) -> Result<R>) -> Result<R> {
@@ -521,9 +524,10 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         fit_rows: Vec::new(),
         protection_checked: false,
         edits: Vec::new(),
+        what_if_write: false,
     };
     let r = f(&mut ctx)?;
-    let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, .. } = ctx;
+    let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, what_if_write, .. } = ctx;
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
     wb.refresh_equations();
@@ -532,6 +536,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     }
     if !structural {
         check_arrays(&d.wb, &wb)?;
+        if !what_if_write {
+            whatif::check_what_if_tables(&d.wb, &mut wb)?;
+        }
     }
     if wb.calc.precision_as_displayed {
         round_edited_as_displayed(&d.wb, &mut wb, &mut changed, structural);
@@ -556,6 +563,12 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
         d.calc.recalc_all(&mut wb);
     } else if !changed.is_empty() {
         d.calc.cells_changed(&mut wb, &changed);
+    }
+    // Data tables are filled after the rest of the workbook, like Excel's TABLE(): each body
+    // cell is a recalculation with a header substituted, so it can't be a dependency of the
+    // ordinary recalculation above.
+    if structural || recalc_all || !changed.is_empty() {
+        whatif::refresh_what_if_tables(&mut wb, &mut d.calc);
     }
     controls::sync_linked_values(&mut wb);
     if let Some(t0) = t0 {

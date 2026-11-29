@@ -10,6 +10,7 @@ mod error_rules;
 mod pivot;
 mod print;
 mod scenarios;
+mod what_if_table;
 
 pub use error_rules::{ErrorRule, ErrorRules, IgnoredError};
 pub use pivot::{
@@ -19,6 +20,7 @@ pub use pivot::{
 };
 pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
 pub use scenarios::{ScenarioDef, ScenarioInput, Scenarios};
+pub use what_if_table::WhatIfTable;
 
 // ---------------------------------------------------------------- tables
 

@@ -1265,6 +1265,7 @@ pub(super) const DIALOGS: &[(&str, &str)] = &[
         "この値は、このセルに定義されているデータ入力規則の制限を満たしていません。",
     ),
     ("You can't change part of an array.", "配列の一部を変更することはできません。"),
+    ("Cannot change part of a data table.", "データ テーブルの一部を変更することはできません。"),
     (
         "Links can't be created to source data on the same sheet as the consolidated data.",
         "統合先と同じシートにある統合元データとはリンクできません。",
@@ -2062,6 +2063,35 @@ pub(super) const EXTRA: &[(&str, &str)] = &[
     ("Move to Beginning", "先頭へ移動"),
     ("Move to End", "末尾へ移動"),
     ("Outline Form", "アウトライン形式"),
+    // Data › Solver and What-If Analysis (Excel's Japanese wording for the names; our own for the notes)
+    ("Simplex LP", "シンプレックス LP"),
+    ("Solver Options", "オプション"),
+    ("Reset All", "すべてリセット"),
+    ("Load/Save", "読み込み/保存"),
+    ("Constraint Cell Reference", "セル参照"),
+    ("Constraint Operator", "演算子"),
+    ("Constraint Value", "制約条件"),
+    ("Model Range:", "モデルの範囲:"),
+    ("The model was loaded.", "モデルを読み込みました。"),
+    (
+        "GRG Nonlinear: a local optimum of a smooth model, from the current values.",
+        "GRG 非線形: 滑らかなモデルの局所的な最適解を、現在の値から探します。",
+    ),
+    (
+        "Simplex LP: for linear models; integer and binary constraints by branch and bound.",
+        "シンプレックス LP: 線形のモデル用です。整数とバイナリの制約は分枝限定法で解きます。",
+    ),
+    (
+        "Evolutionary: a genetic search for models that aren't smooth; every variable cell needs bounds.",
+        "エボリューショナリー: 滑らかでないモデルを遺伝的アルゴリズムで探します。変数セルにはすべて上限と下限が必要です。",
+    ),
+    ("Needs an optimal or converged solution: Solver stopped before reaching one.", "最適解か収束した解が必要です。ソルバーはその前に止まりました。"),
+    (
+        "Needs Simplex LP or GRG Nonlinear, a Max or Min objective and no integer constraints.",
+        "シンプレックス LP か GRG 非線形で、目的が最大値か最小値、整数の制約が無いときに作れます。",
+    ),
+    ("Enter a scenario name.", "シナリオ名を入力してください。"),
+    ("Enter the changing cells.", "変化させるセルを入力してください。"),
 ];
 
 /// The AutoFilter dropdown's Text, Number and Date Filters submenus and the Custom AutoFilter and

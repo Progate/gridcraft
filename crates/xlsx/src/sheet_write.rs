@@ -246,6 +246,8 @@ struct CellWriteInput<'a> {
     dynamic_range: Option<&'a RangeRef>,
     /// The name of the table the cell is in, which its unnamed structured references refer to.
     table: Option<&'a str>,
+    /// The data table whose body starts at this cell, saved there as `<f t="dataTable">`.
+    what_if: Option<&'a gridcraft_model::WhatIfTable>,
 }
 
 /// The sheet's slicer part and one cache part per slicer; returns the worksheet extension that
@@ -868,6 +870,7 @@ fn write_sheet_data(s: &mut String, data: SheetCellData<'_>, sid: &dyn Fn(gridcr
                         .filter(|x| x.formula.is_some())
                         .and_then(|_| sheet.tables.iter().find(|t| t.range.contains(cell_ref)))
                         .map(|t| t.name.as_str()),
+                    what_if: sheet.what_if_tables.iter().find(|t| t.body().start == cell_ref),
                 },
                 sid,
                 out,
@@ -1010,7 +1013,7 @@ fn write_split_pane(s: &mut String, sheet: &Sheet, rows: u32, cols: u32, active:
 }
 
 fn write_cell(s: &mut String, input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out) {
-    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range: dynamic, table } = input;
+    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range: dynamic, table, what_if } = input;
     let style = cell.map(|x| sid(x.style)).unwrap_or(0);
     s.push_str("<c r=\"");
     push_a1(s, c);
@@ -1101,6 +1104,10 @@ fn write_cell(s: &mut String, input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_
         s.push_str("</c>");
         return;
     }
+    if let Some(t) = what_if.filter(|_| ov.is_none()) {
+        write_what_if_cell(s, t, &value);
+        return;
+    }
     match &value {
         Value::Empty | Value::Array(_) => s.push_str("/>"),
         Value::Number(n) => {
@@ -1117,6 +1124,48 @@ fn write_cell(s: &mut String, input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_
             let _ = write!(s, " t=\"e\"><v>{}</v></c>", e.as_str());
         }
     }
+}
+
+/// The first cell of a data table's body, as Excel saves it: `<f t="dataTable" ref dt2D dtr r1
+/// r2/>` and the cell's cached value (`r1` is the row input of a two-variable table, else the one
+/// input; `dtr` says that one input takes the top row's values).
+fn write_what_if_cell(s: &mut String, t: &gridcraft_model::WhatIfTable, value: &Value) {
+    let ty = match value {
+        Value::Text(_) => " t=\"str\"",
+        Value::Bool(_) => " t=\"b\"",
+        Value::Error(_) => " t=\"e\"",
+        _ => "",
+    };
+    let _ = write!(s, "{ty}><f t=\"dataTable\" ref=\"{}\"", t.body().a1());
+    match (t.row_input, t.col_input) {
+        (Some(r), Some(c)) => {
+            let _ = write!(s, " dt2D=\"1\" dtr=\"1\" r1=\"{}\" r2=\"{}\"", r.a1(), c.a1());
+        }
+        (Some(r), None) => {
+            let _ = write!(s, " dt2D=\"0\" dtr=\"1\" r1=\"{}\"", r.a1());
+        }
+        (None, Some(c)) => {
+            let _ = write!(s, " dt2D=\"0\" dtr=\"0\" r1=\"{}\"", c.a1());
+        }
+        (None, None) => {}
+    }
+    s.push_str("/>");
+    match value {
+        Value::Number(n) => {
+            let _ = write!(s, "<v>{}</v>", num(*n));
+        }
+        Value::Text(t) => {
+            let _ = write!(s, "<v>{}</v>", esc(&encode_xstring(t)));
+        }
+        Value::Bool(b) => {
+            let _ = write!(s, "<v>{}</v>", *b as u8);
+        }
+        Value::Error(e) => {
+            let _ = write!(s, "<v>{}</v>", e.as_str());
+        }
+        _ => {}
+    }
+    s.push_str("</c>");
 }
 
 const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";

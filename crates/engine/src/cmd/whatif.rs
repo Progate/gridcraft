@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use gridcraft_calc::Calc;
 use gridcraft_core::{CellRef, RangeRef, Value};
-use gridcraft_model::{CalcMode, Cell, Sheet, StyleId, Workbook};
+use gridcraft_model::{CalcMode, Cell, Sheet, StyleId, WhatIfTable, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Data Table…",
             ["Data", "Forecast", "What-If Analysis"],
             None,
-            "{range: \"D2:E10\", rowInput?: \"B1\", columnInput?: \"B2\"} one-variable (values down the first column with columnInput, or across the top row with rowInput; formulas in the other edge) or two-variable (formula in the top-left corner). Computes every result by substitution and writes static values (a snapshot, not a live {=TABLE()}); ≤100,000 cells.",
+            "{range: \"D2:E10\", rowInput?: \"B1\", columnInput?: \"B2\"} one-variable (values down the first column with columnInput, or across the top row with rowInput; formulas in the other edge) or two-variable (formula in the top-left corner). Computes every result by substitution and keeps the table live, as Excel's {=TABLE()}: after each edit the body is filled again, the formula bar shows {=TABLE(row,column)} for a body cell, a body cell can't be changed alone (clear the whole body to remove the table), and the table is saved as <f t=\"dataTable\">; ≤100,000 cells. The input cells must be on the table's sheet.",
             has_doc,
             data_table
         ),
@@ -200,10 +200,15 @@ pub(crate) struct Trial {
 
 impl Trial {
     pub(crate) fn new(d: &DocState) -> Trial {
-        let mut base = (*d.wb).clone();
+        Trial::from_parts(&d.wb, &d.calc)
+    }
+
+    /// A trial on a workbook that isn't the document's yet (a commit in progress).
+    pub(crate) fn from_parts(wb: &Workbook, calc: &Calc) -> Trial {
+        let mut base = wb.clone();
         // What-if analysis always recalculates, even in manual mode.
         base.calc.mode = CalcMode::Automatic;
-        Trial { base, calc: d.calc.clone() }
+        Trial { base, calc: calc.clone() }
     }
 
     /// Sets `sets` to constants, recalculates their dependents and reads `reads`.
@@ -367,59 +372,33 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
     if r.height() < 2 || r.width() < 2 {
         return Err(bad(CMD, "the table needs at least two rows and two columns"));
     }
-    let body = RangeRef::new(CellRef::new(r.start.row + 1, r.start.col + 1), r.end);
+    let table = WhatIfTable { range: r, row_input: row_in.map(|i| i.1), col_input: col_in.map(|i| i.1) };
+    let body = table.body();
     if body.count() > MAX_TABLE_CELLS {
         return Err(bad(CMD, format!("the table body is too large ({MAX_TABLE_CELLS} cells max)")));
     }
+    // Excel: "Input cell reference is not valid." for an input on another sheet or inside the
+    // table, since TABLE() names its inputs without a sheet and the table can't feed itself.
     for input in [row_in, col_in].into_iter().flatten() {
-        if input.0 == si && r.contains(input.1) {
+        if input.0 != si || r.contains(input.1) {
             return Err(EngineError::Other("Input cell reference is not valid.".into()));
         }
     }
     let d = s.doc()?;
-    let sh = d.wb.sheet(si).ok_or(EngineError::NoDocument)?;
-    let (r0, c0) = (r.start.row, r.start.col);
     let mut trial = Trial::new(d);
-    let mut out: Vec<(CellRef, Value)> = Vec::with_capacity(body.count() as usize);
+    let out = table_values(&mut trial, &d.wb, si, &table);
     let mode = match (row_in, col_in) {
-        (None, Some((isi, ic))) => {
-            let reads: Vec<(usize, CellRef)> = (c0 + 1..=r.end.col).map(|c| (si, CellRef::new(r0, c))).collect();
-            for row in r0 + 1..=r.end.row {
-                let v = sh.value(CellRef::new(row, c0));
-                let vals = trial.run(&[(isi, ic, v)], &reads);
-                for (k, val) in vals.into_iter().enumerate() {
-                    out.push((CellRef::new(row, c0 + 1 + k as u32), val));
-                }
-            }
-            "column"
-        }
-        (Some((isi, ic)), None) => {
-            let reads: Vec<(usize, CellRef)> = (r0 + 1..=r.end.row).map(|row| (si, CellRef::new(row, c0))).collect();
-            for col in c0 + 1..=r.end.col {
-                let v = sh.value(CellRef::new(r0, col));
-                let vals = trial.run(&[(isi, ic, v)], &reads);
-                for (k, val) in vals.into_iter().enumerate() {
-                    out.push((CellRef::new(r0 + 1 + k as u32, col), val));
-                }
-            }
-            "row"
-        }
-        (Some((rsi, rc)), Some((csi, cc))) => {
-            let reads = [(si, CellRef::new(r0, c0))];
-            for row in r0 + 1..=r.end.row {
-                let cv = sh.value(CellRef::new(row, c0));
-                for col in c0 + 1..=r.end.col {
-                    let rv = sh.value(CellRef::new(r0, col));
-                    let vals = trial.run(&[(rsi, rc, rv), (csi, cc, cv.clone())], &reads);
-                    out.push((CellRef::new(row, col), vals.into_iter().next().unwrap_or_default()));
-                }
-            }
-            "twoVariable"
-        }
-        (None, None) => return Err(bad(CMD, "give `rowInput`, `columnInput` or both")),
+        (None, Some(_)) => "column",
+        (Some(_), None) => "row",
+        _ => "twoVariable",
     };
     let n = out.len();
     edit(s, |cx| {
+        cx.what_if_write = true;
+        let sh = cx.sheet_mut(si)?;
+        // A table over (part of) another one replaces it, as Excel's dialog overwrites the cells.
+        sh.what_if_tables.retain(|t| !t.range.intersects(&r));
+        sh.what_if_tables.push(table);
         for (c, v) in out {
             let sh = cx.sheet_mut(si)?;
             let style = sh.style_id(c);
@@ -428,7 +407,115 @@ fn data_table(s: &mut Session, p: &Json) -> Result<Json> {
         }
         Ok(())
     })?;
-    Ok(json!({"range": body.a1(), "cells": n, "mode": mode, "static": true}))
+    Ok(json!({"range": body.a1(), "cells": n, "mode": mode, "static": false, "formula": table.bar_text()}))
+}
+
+/// The values of a data table's body: each header in the top row or left column substituted into
+/// its input cell, the workbook recalculated, and the formula edge read.
+pub(crate) fn table_values(trial: &mut Trial, wb: &Workbook, si: usize, t: &WhatIfTable) -> Vec<(CellRef, Value)> {
+    let Some(sh) = wb.sheet(si) else { return vec![] };
+    let r = t.range;
+    let (r0, c0) = (r.start.row, r.start.col);
+    let mut out: Vec<(CellRef, Value)> = Vec::with_capacity(t.body().count() as usize);
+    match (t.row_input, t.col_input) {
+        (None, Some(ic)) => {
+            let reads: Vec<(usize, CellRef)> = (c0 + 1..=r.end.col).map(|c| (si, CellRef::new(r0, c))).collect();
+            for row in r0 + 1..=r.end.row {
+                let v = sh.value(CellRef::new(row, c0));
+                for (k, val) in trial.run(&[(si, ic, v)], &reads).into_iter().enumerate() {
+                    out.push((CellRef::new(row, c0 + 1 + k as u32), val));
+                }
+            }
+        }
+        (Some(ic), None) => {
+            let reads: Vec<(usize, CellRef)> = (r0 + 1..=r.end.row).map(|row| (si, CellRef::new(row, c0))).collect();
+            for col in c0 + 1..=r.end.col {
+                let v = sh.value(CellRef::new(r0, col));
+                for (k, val) in trial.run(&[(si, ic, v)], &reads).into_iter().enumerate() {
+                    out.push((CellRef::new(r0 + 1 + k as u32, col), val));
+                }
+            }
+        }
+        (Some(rc), Some(cc)) => {
+            let reads = [(si, CellRef::new(r0, c0))];
+            for row in r0 + 1..=r.end.row {
+                let cv = sh.value(CellRef::new(row, c0));
+                for col in c0 + 1..=r.end.col {
+                    let rv = sh.value(CellRef::new(r0, col));
+                    let vals = trial.run(&[(si, rc, rv), (si, cc, cv.clone())], &reads);
+                    out.push((CellRef::new(row, col), vals.into_iter().next().unwrap_or_default()));
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    out
+}
+
+/// Fills every data table's body again after an edit (Excel recalculates TABLE() with the rest
+/// of the workbook unless Calculation Options is "Automatic Except for Data Tables" or Manual),
+/// then recalculates what reads the body. Cells whose value didn't change aren't written.
+pub(crate) fn refresh_what_if_tables(wb: &mut Workbook, calc: &mut Calc) {
+    if wb.calc.mode != CalcMode::Automatic {
+        return;
+    }
+    let tables: Vec<(usize, WhatIfTable)> =
+        wb.sheets.iter().enumerate().flat_map(|(si, sh)| sh.what_if_tables.iter().map(move |t| (si, *t))).collect();
+    if tables.is_empty() {
+        return;
+    }
+    let mut trial = Trial::from_parts(wb, calc);
+    let mut keys = Vec::new();
+    for (si, t) in tables {
+        let vals = table_values(&mut trial, wb, si, &t);
+        let Some(sh) = wb.sheet_mut(si) else { continue };
+        for (c, v) in vals {
+            if sh.cell(c).is_some_and(|x| x.formula.is_none() && x.value == v) {
+                continue;
+            }
+            let style = sh.style_id(c);
+            sh.set_cell(c, Cell { value: v, formula: None, style, py: None });
+            keys.push((si, c));
+        }
+    }
+    if !keys.is_empty() {
+        calc.cells_changed(wb, &keys);
+    }
+}
+
+/// Refuses an edit that changed some cells of a data table's body but not all of them (Excel:
+/// "Cannot change part of a data table."). Clearing the whole body removes the table, as
+/// selecting it and pressing Delete does in Excel.
+pub(crate) fn check_what_if_tables(old: &Workbook, new: &mut Workbook) -> Result<()> {
+    for before in &old.sheets {
+        if before.what_if_tables.is_empty() {
+            continue;
+        }
+        let Some(si) = new.sheet_index(&before.name) else { continue };
+        let Some(after) = new.sheets.get(si) else { continue };
+        if std::sync::Arc::ptr_eq(before, after) {
+            continue;
+        }
+        let diffs = before.cells.diff(&after.cells);
+        let mut cleared = Vec::new();
+        for t in &before.what_if_tables {
+            let body = t.body();
+            if !diffs.iter().any(|c| body.contains(*c)) {
+                continue;
+            }
+            if body.iter().all(|c| after.cell(c).is_none_or(|x| !x.has_content())) {
+                cleared.push(*t);
+            } else {
+                return Err(EngineError::Other("Cannot change part of a data table.".into()));
+            }
+        }
+        if !cleared.is_empty()
+            && let Some(sh) = new.sheet_mut(si)
+        {
+            sh.what_if_tables.retain(|t| !cleared.contains(t));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

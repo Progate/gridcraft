@@ -171,6 +171,9 @@ pub struct Sheet {
     /// Cells in the Watch Window (`<cellWatches>`), in the order they were added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cell_watches: Vec<CellRef>,
+    /// What-If Analysis ▸ Data Table ranges (`<f t="dataTable">`), recalculated after each edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub what_if_tables: Vec<crate::WhatIfTable>,
     pub print: PrintSettings,
     /// Last selection and scroll position, saved with the file.
     pub view_active: CellRef,
@@ -258,6 +261,7 @@ impl Sheet {
             scenarios: None,
             ignored_errors: vec![],
             cell_watches: vec![],
+            what_if_tables: vec![],
             print: PrintSettings::default(),
             view_active: CellRef::default(),
             view_top_left: CellRef::default(),

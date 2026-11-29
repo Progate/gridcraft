@@ -58,6 +58,8 @@ struct RowState {
     /// The cell being read lost its shared formula to a copy limit: its cached value is kept, even
     /// inside an array range (where a formula's cached values otherwise give way to the spill).
     shared_copy_refused: bool,
+    /// What-If Analysis data tables (`<f t="dataTable">` on the body's first cell).
+    what_if: Vec<gridcraft_model::WhatIfTable>,
     dropped: u64,
     rows: u64,
 }
@@ -205,7 +207,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, cr
     if st.dropped > 0 {
         cx.warn(format!("sheet \"{name}\": {} cells or rows outside the 1,048,576 × 16,384 grid were dropped", st.dropped));
     }
-    settle_python_spills_past_budget(&st, &mut sheet);
+    finish_rows(&mut st, &mut sheet);
     drop(bytes);
 
     let mut fit_to_page = false;
@@ -915,7 +917,15 @@ fn read_formula_text(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, 
             Some(fm)
         }
         "dataTable" => {
-            cx.warn("what-if data tables are not supported; kept their values");
+            // The body's values stay as the file cached them; the table fills them again after
+            // the next edit. `r1` is the row input of a two-variable table (`dt2D`), else the
+            // one input: across the top row with `dtr`, down the left column without.
+            if let Some(t) = read_what_if_table(f, pos)
+                && st.what_if.len() < MAX_WHAT_IF_TABLES
+                && !st.what_if.iter().any(|o| o.range.intersects(&t.range))
+            {
+                st.what_if.push(t);
+            }
             None
         }
         _ => {
@@ -926,6 +936,40 @@ fn read_formula_text(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, 
             }
         }
     }
+}
+
+/// What the cells read row by row leave for the sheet: Python spills past the budget and the
+/// data tables found on the way.
+fn finish_rows(st: &mut RowState, sheet: &mut Sheet) {
+    settle_python_spills_past_budget(st, sheet);
+    sheet.what_if_tables = std::mem::take(&mut st.what_if);
+}
+
+/// Data tables kept per sheet; more are read as their cached values only.
+const MAX_WHAT_IF_TABLES: usize = 1_000;
+
+/// A `<f t="dataTable" ref="C5:E10" dt2D="1" dtr="1" r1="B3" r2="B4"/>` on the body's first
+/// cell `pos`. The table's range takes in the header row and column above and left of the body.
+fn read_what_if_table(f: &El, pos: CellRef) -> Option<gridcraft_model::WhatIfTable> {
+    let body = f.attr("ref").and_then(RangeRef::parse).unwrap_or(RangeRef::cell(pos));
+    if body.start.row == 0 || body.start.col == 0 || body.start != pos {
+        return None;
+    }
+    let flag = |k: &str| f.attr(k).is_some_and(|v| v == "1" || v == "true");
+    let r1 = f.attr("r1").and_then(CellRef::parse);
+    let r2 = f.attr("r2").and_then(CellRef::parse);
+    let (row_input, col_input) = if flag("dt2D") {
+        (Some(r1?), Some(r2?))
+    } else if flag("dtr") {
+        (Some(r1?), None)
+    } else {
+        (None, Some(r1?))
+    };
+    let range = RangeRef::new(CellRef::new(body.start.row - 1, body.start.col - 1), body.end);
+    if [row_input, col_input].into_iter().flatten().any(|c| range.contains(c)) {
+        return None;
+    }
+    Some(gridcraft_model::WhatIfTable { range, row_input, col_input })
 }
 
 /// `2024-03-15`, `2024-03-15T10:30:00Z`, `10:30:00` → serial.

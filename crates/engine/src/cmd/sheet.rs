@@ -180,6 +180,23 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
     }
     sh.ignored_errors.retain(|ie| !ie.ranges.is_empty());
     sh.cell_watches = sh.cell_watches.iter().filter_map(|c| map_cell(*c)).collect();
+    // A data table moves with its cells; one whose inputs are deleted or that loses its body is
+    // dropped and keeps its last values, as the values without TABLE() would read.
+    sh.what_if_tables = std::mem::take(&mut sh.what_if_tables)
+        .into_iter()
+        .filter_map(|t| {
+            let range = map_range(t.range).filter(|r| r.height() >= 2 && r.width() >= 2)?;
+            let row_input = match t.row_input {
+                Some(c) => Some(map_cell(c)?),
+                None => None,
+            };
+            let col_input = match t.col_input {
+                Some(c) => Some(map_cell(c)?),
+                None => None,
+            };
+            Some(gridcraft_model::WhatIfTable { range, row_input, col_input })
+        })
+        .collect();
     sh.cond_formats.retain(|cf| !cf.ranges.is_empty());
     for dv in sh.validations.iter_mut() {
         dv.ranges = dv.ranges.iter().filter_map(|r| map_range(*r)).collect();
@@ -762,6 +779,23 @@ pub(super) fn shift_cell_features(sh: &mut Sheet, e: &Edit) {
     }
     sh.ignored_errors.retain(|ie| !ie.ranges.is_empty());
     sh.cell_watches = sh.cell_watches.iter().filter_map(|c| map_cell(*c)).collect();
+    // A data table moves with its cells; one whose inputs are deleted or that loses its body is
+    // dropped and keeps its last values, as the values without TABLE() would read.
+    sh.what_if_tables = std::mem::take(&mut sh.what_if_tables)
+        .into_iter()
+        .filter_map(|t| {
+            let range = map_range(t.range, e).filter(|r| r.height() >= 2 && r.width() >= 2)?;
+            let row_input = match t.row_input {
+                Some(c) => Some(map_cell(c)?),
+                None => None,
+            };
+            let col_input = match t.col_input {
+                Some(c) => Some(map_cell(c)?),
+                None => None,
+            };
+            Some(gridcraft_model::WhatIfTable { range, row_input, col_input })
+        })
+        .collect();
     sh.cond_formats.retain(|cf| !cf.ranges.is_empty());
     for dv in sh.validations.iter_mut() {
         dv.ranges = dv.ranges.iter().filter_map(|r| map_range(*r, e)).collect();
