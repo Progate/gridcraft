@@ -176,6 +176,13 @@ impl Language {
     /// The system's preferred interface language, best effort; English when it is unknown or
     /// unsupported. Used as the first-run default while nothing is saved.
     pub fn system() -> Self {
+        // `GRIDCRAFT_LANGUAGE` first, as DeckCraft's `DECKCRAFT_LANGUAGE` and WordCraft's
+        // `WORDCRAFT_LANGUAGE`: a host (the browser build's page) or a script picks the language
+        // without changing the locale, and the engine already reads it for text it writes
+        // (`Prefs::language`), so the interface and the workbook agree.
+        if let Some(language) = std::env::var("GRIDCRAFT_LANGUAGE").ok().and_then(|tag| Self::from_tag(&tag)) {
+            return language;
+        }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             // WASI (BrowserOS) has no locale API; the locale variables say it, as on Linux.
