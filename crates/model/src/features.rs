@@ -6,6 +6,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::style::{Color, Style};
 
+mod error_rules;
+mod pivot;
+mod print;
+mod scenarios;
+mod what_if_table;
+
+pub use error_rules::{ErrorRule, ErrorRules, IgnoredError};
+pub use pivot::{
+    MAX_RANGE_BINS, PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLabelFilter, PivotLabelOp, PivotLayout, PivotRangeGroup,
+    PivotShowAs, PivotSort, PivotTable, PivotTopBy, PivotValue, PivotValueFilter, PivotValueOp, RangeBins, date_group_date, date_group_item,
+    date_group_items,
+};
+pub use print::{EditRange, HfPage, LineInfo, Orientation, PageOrder, PrintSettings, SheetProtection, password_hash};
+pub use scenarios::{ScenarioDef, ScenarioInput, Scenarios};
+pub use what_if_table::WhatIfTable;
+
 // ---------------------------------------------------------------- tables
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +240,30 @@ pub enum CfRule {
     },
 }
 
+impl CfRule {
+    /// The differential style a matching rule applies; colour scales, data bars and icon sets have none.
+    pub fn style(&self) -> Option<&Style> {
+        match self {
+            CfRule::CellIs { style, .. }
+            | CfRule::Expression { style, .. }
+            | CfRule::ContainsText { style, .. }
+            | CfRule::NotContainsText { style, .. }
+            | CfRule::BeginsWith { style, .. }
+            | CfRule::EndsWith { style, .. }
+            | CfRule::Blanks { style }
+            | CfRule::NoBlanks { style }
+            | CfRule::Errors { style }
+            | CfRule::NoErrors { style }
+            | CfRule::Duplicate { style }
+            | CfRule::Unique { style }
+            | CfRule::Top10 { style, .. }
+            | CfRule::AboveAverage { style, .. }
+            | CfRule::TimePeriod { style, .. } => Some(style),
+            CfRule::ColorScale { .. } | CfRule::DataBar { .. } | CfRule::IconSet { .. } => None,
+        }
+    }
+}
+
 /// Number of icons in an icon set (`3Arrows` → 3, `5Quarters` → 5), always 3 to 5.
 pub fn icon_count(set: &str) -> usize {
     set.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(3).clamp(3, 5) as usize
@@ -323,6 +363,34 @@ pub struct Comment {
     /// read from the file (`dT`); empty when unknown, e.g. for comments made here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dates: Vec<String>,
+    /// Where the note's box sits and how big it is, as read from the file; `None` (a note made
+    /// here, or a file without the shape) writes the default box next to the cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_box: Option<NoteBox>,
+}
+
+/// A note box's place and size, from the note's VML shape: Excel's `<x:Anchor>` with its corners
+/// stored relative to the note's cell, so the box moves with the note when rows or columns are
+/// inserted or deleted, and the shape's width and height.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NoteBox {
+    /// Top-left corner: columns and rows from the note's cell (negative = left of or above it),
+    /// then the pixel offset into that column and row.
+    pub from: NoteCorner,
+    /// Bottom-right corner, the same way.
+    pub to: NoteCorner,
+    /// The shape's width and height in points (the VML style's `width`/`height`), when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_pt: Option<(f64, f64)>,
+}
+
+/// One corner of a [`NoteBox`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCorner {
+    pub col: i64,
+    pub col_px: u32,
+    pub row: i64,
+    pub row_px: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -382,6 +450,7 @@ pub enum ChartKind {
     Doughnut,
     Area,
     AreaStacked,
+    AreaStacked100,
     Scatter,
     ScatterLines,
     Bubble,
@@ -406,6 +475,14 @@ pub enum LegendPos {
     Right,
 }
 
+/// Quartile calculation for a box & whisker series.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuartileMethod {
+    #[default]
+    Exclusive,
+    Inclusive,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Series {
     /// Formula text for the series name (`Sheet1!$B$1`) or a literal.
@@ -421,9 +498,16 @@ pub struct Series {
     /// Draw line segments as a smoothed (spline) curve.
     #[serde(default)]
     pub smooth: bool,
+    /// Box & whisker quartiles; Excel defaults to exclusive.
+    #[serde(default)]
+    pub quartiles: QuartileMethod,
     /// Trendlines fitted to this series (Excel allows several per series).
     #[serde(default)]
     pub trendlines: Vec<Trendline>,
+    /// Waterfall: the points (0-based) set as totals (Format Data Point ▸ Set as total), drawn as
+    /// full bars from zero. Saved as the chartex series' `cx:layoutPr/cx:subtotals`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtotals: Vec<u32>,
 }
 
 /// Regression a trendline fits (`c:trendlineType`).
@@ -482,6 +566,40 @@ pub struct Trendline {
     pub dash: Option<LineDash>,
 }
 
+impl Trendline {
+    /// Longest forward / backward forecast kept from a file or a command, in x units. Excel's own
+    /// limit is unconfirmed; the renderer additionally bounds the forecast by the plot's slot budget.
+    pub const MAX_FORECAST: f64 = 100_000.0;
+
+    /// A forecast distance as stored: finite, not negative (NaN and infinity become 0) and at most
+    /// [`Self::MAX_FORECAST`].
+    pub fn clamp_forecast(v: f64) -> f64 {
+        if v.is_finite() && v > 0.0 { v.min(Self::MAX_FORECAST) } else { 0.0 }
+    }
+}
+
+/// Charts saved before `hole_size` existed were drawn with a 50% hole. New charts and charts read
+/// from XLSX set 75 explicitly (Excel's default), so only a missing JSON field keeps the old look.
+fn default_hole_size() -> u8 {
+    50
+}
+
+/// A chart's data table (`c:dTable`), independent of the chart legend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChartDataTable {
+    pub show_keys: bool,
+    pub horizontal_border: bool,
+    pub vertical_border: bool,
+    pub outline: bool,
+}
+
+impl Default for ChartDataTable {
+    fn default() -> Self {
+        Self { show_keys: true, horizontal_border: true, vertical_border: true, outline: true }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chart {
     pub id: u32,
@@ -491,8 +609,17 @@ pub struct Chart {
     pub series: Vec<Series>,
     pub legend: LegendPos,
     pub data_labels: bool,
+    #[serde(default)]
+    pub data_table: Option<ChartDataTable>,
     pub gridlines: bool,
     pub style: u32,
+    /// Doughnut hole size as a percentage of the plot radius (Excel's 10–90 range). New charts and
+    /// XLSX imports use Excel's 75; a document saved before this field existed reads as 50.
+    #[serde(default = "default_hole_size")]
+    pub hole_size: u8,
+    /// Pie/doughnut first slice angle in degrees clockwise from 12 o'clock (0–359).
+    #[serde(default)]
+    pub first_slice_angle: u16,
     pub x_title: Option<String>,
     pub y_title: Option<String>,
     /// Source range when created from a selection (for Switch Row/Column).
@@ -502,17 +629,353 @@ pub struct Chart {
     /// whenever the PivotTable is refreshed or its layout changes.
     #[serde(default)]
     pub pivot: Option<String>,
+    /// Alt Text for screen readers (the drawing's `xdr:cNvPr` `title` and `descr`).
+    #[serde(default)]
+    pub alt_text: AltText,
+    /// What the data labels show while `data_labels` is on (Format Data Labels ▸ Label Contains).
+    #[serde(default)]
+    pub label_parts: LabelParts,
+    /// Excel's automatic chart title (`c:title` without `c:tx`): shown while `title` is `None`,
+    /// it reads the series name when the chart has one series and Chart Title (グラフ タイトル)
+    /// otherwise, so it follows the data instead of keeping the text it had. Typing a title
+    /// turns it into literal text.
+    #[serde(default)]
+    pub auto_title: bool,
+    /// Add Chart Element ▸ Chart Title ▸ Centered Overlay (中央揃えで重ねて配置): the title sits
+    /// over the plot instead of taking room above it (`c:title/c:overlay`).
+    #[serde(default)]
+    pub title_overlay: bool,
+    /// Chart Design ▸ Chart Styles: the chosen style as Excel's chart style id, saved as the
+    /// `id` of the chart's style part (`cs:chartStyle`). `None` is the chart type's first style
+    /// (Style 1), which a new chart and a change of chart type get.
+    #[serde(default)]
+    pub chart_style: Option<u32>,
+    /// Axis Titles ▸ Secondary Vertical (第 2 縦軸): the secondary value axis's title.
+    #[serde(default)]
+    pub y2_title: Option<String>,
+    /// A histogram's bins (Format Axis ▸ Bins); `None` is Excel's automatic bins.
+    #[serde(default)]
+    pub bins: Option<HistogramBins>,
+    /// A PivotChart's field buttons (PivotChart Analyze ▸ Field Buttons): which kinds it draws.
+    #[serde(default)]
+    pub pivot_buttons: PivotFieldButtons,
+}
+
+/// The kinds of field buttons a PivotChart draws on itself, as PivotChart Analyze ▸ Field Buttons
+/// (フィールド ボタン) shows and hides them, saved as the chart's `c14:pivotOptions`
+/// (`dropZoneFilter`, `dropZoneSeries`, `dropZoneCategories`, `dropZoneData`). A new PivotChart
+/// shows them all, as Excel's does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PivotFieldButtons {
+    /// Report filter field buttons, at the top left.
+    pub report_filter: bool,
+    /// Legend (series) field buttons, above the legend.
+    pub legend: bool,
+    /// Axis (category) field buttons, at the bottom left.
+    pub axis: bool,
+    /// Value field buttons, at the top left of the plot.
+    pub value: bool,
+}
+
+impl Default for PivotFieldButtons {
+    fn default() -> Self {
+        PivotFieldButtons::ALL
+    }
+}
+
+impl PivotFieldButtons {
+    /// Every kind shown.
+    pub const ALL: PivotFieldButtons = PivotFieldButtons { report_filter: true, legend: true, axis: true, value: true };
+    /// Hide All (すべて非表示).
+    pub const NONE: PivotFieldButtons = PivotFieldButtons { report_filter: false, legend: false, axis: false, value: false };
+
+    /// Whether any kind is shown.
+    pub fn any(self) -> bool {
+        self.report_filter || self.legend || self.axis || self.value
+    }
+}
+
+/// Format Axis ▸ Axis Options of a histogram (`cx:binning`): bin width or number of bins (neither:
+/// automatic), and the overflow and underflow bins that gather the values beyond a cut-off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistogramBins {
+    /// Bin width (`cx:binSize`).
+    pub width: Option<f64>,
+    /// Number of bins (`cx:binCount`).
+    pub count: Option<u32>,
+    /// Overflow bin: values above it are counted in one last bin.
+    pub overflow: Option<f64>,
+    /// Underflow bin: values at or below it are counted in one first bin.
+    pub underflow: Option<f64>,
+}
+
+impl HistogramBins {
+    /// Most bins a histogram draws or a file or command may ask for.
+    pub const MAX_COUNT: u32 = 1000;
+}
+
+/// Format Data Labels ▸ Label Options: the parts of a data label (`c:dLbls` `showSerName`,
+/// `showCatName`, `showVal`, `showPercent`, `showLeaderLines`), where it sits (`c:dLblPos`) and
+/// whether it is drawn as Excel's Data Callout. The default is the value alone, with leader lines,
+/// at the chart type's default position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabelParts {
+    pub series_name: bool,
+    pub category_name: bool,
+    pub value: bool,
+    /// Pie and doughnut charts: each point's share of the total.
+    pub percentage: bool,
+    pub leader_lines: bool,
+    /// Label Position (`c:dLblPos`); `None` is the chart type's default, which Excel leaves unsaved.
+    pub position: Option<LabelPos>,
+    /// Add Chart Element ▸ Data Labels ▸ Data Callout (データの吹き出し): each label in a callout
+    /// box pointing at its point (`c15:spPr` with a `wedgeRectCallout` shape).
+    pub callout: bool,
+}
+
+impl Default for LabelParts {
+    fn default() -> Self {
+        LabelParts { series_name: false, category_name: false, value: true, percentage: false, leader_lines: true, position: None, callout: false }
+    }
+}
+
+/// A data label's position (`c:dLblPos`, ST_DLblPos). Which ones a chart type offers is
+/// [`label_positions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelPos {
+    /// 中央 (`ctr`)
+    Center,
+    /// 内側終点 / pie 内部外側 (`inEnd`)
+    InsideEnd,
+    /// 内側軸寄り (`inBase`)
+    InsideBase,
+    /// 外側終点 / pie 外部 (`outEnd`)
+    OutsideEnd,
+    /// 自動調整 (`bestFit`)
+    BestFit,
+    /// 左 (`l`)
+    Left,
+    /// 右 (`r`)
+    Right,
+    /// 上 (`t`)
+    Above,
+    /// 下 (`b`)
+    Below,
+}
+
+impl LabelPos {
+    /// Every position, in the order Excel's menus list them.
+    pub const ALL: [LabelPos; 9] = [
+        LabelPos::Center,
+        LabelPos::InsideEnd,
+        LabelPos::InsideBase,
+        LabelPos::OutsideEnd,
+        LabelPos::BestFit,
+        LabelPos::Left,
+        LabelPos::Right,
+        LabelPos::Above,
+        LabelPos::Below,
+    ];
+
+    /// The `c:dLblPos` value.
+    pub fn xml(self) -> &'static str {
+        match self {
+            LabelPos::Center => "ctr",
+            LabelPos::InsideEnd => "inEnd",
+            LabelPos::InsideBase => "inBase",
+            LabelPos::OutsideEnd => "outEnd",
+            LabelPos::BestFit => "bestFit",
+            LabelPos::Left => "l",
+            LabelPos::Right => "r",
+            LabelPos::Above => "t",
+            LabelPos::Below => "b",
+        }
+    }
+
+    pub fn from_xml(v: &str) -> Option<LabelPos> {
+        LabelPos::ALL.into_iter().find(|p| p.xml() == v.trim())
+    }
+
+    /// The command parameter name (`center`, `insideEnd`, …).
+    pub fn id(self) -> &'static str {
+        match self {
+            LabelPos::Center => "center",
+            LabelPos::InsideEnd => "insideEnd",
+            LabelPos::InsideBase => "insideBase",
+            LabelPos::OutsideEnd => "outsideEnd",
+            LabelPos::BestFit => "bestFit",
+            LabelPos::Left => "left",
+            LabelPos::Right => "right",
+            LabelPos::Above => "above",
+            LabelPos::Below => "below",
+        }
+    }
+
+    pub fn from_id(v: &str) -> Option<LabelPos> {
+        LabelPos::ALL.into_iter().find(|p| p.id() == v)
+    }
+}
+
+/// The label positions Add Chart Element ▸ Data Labels offers for a chart type, as Excel's menu
+/// does: a clustered column or bar has Outside End, a stacked one does not; lines, scatter and
+/// bubble charts place labels around the point; pies add Best Fit. Types whose labels have one
+/// place (area, doughnut, radar, the newer chart types, combos) offer none: they show or hide,
+/// and Excel rejects a `c:dLblPos` on them.
+pub fn label_positions(kind: ChartKind) -> &'static [LabelPos] {
+    use LabelPos::*;
+    match kind {
+        ChartKind::ColumnClustered | ChartKind::BarClustered => &[Center, InsideEnd, InsideBase, OutsideEnd],
+        ChartKind::ColumnStacked | ChartKind::ColumnStacked100 | ChartKind::BarStacked | ChartKind::BarStacked100 => &[Center, InsideEnd, InsideBase],
+        ChartKind::Line | ChartKind::LineMarkers | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble => {
+            &[Center, Left, Right, Above, Below]
+        }
+        ChartKind::Pie => &[Center, InsideEnd, OutsideEnd, BestFit],
+        _ => &[],
+    }
+}
+
+/// Whether Add Chart Element ▸ Data Labels offers Data Callout (データの吹き出し) for a chart type:
+/// the classic chart types, not the newer ones (waterfall, funnel, treemap…) or a stock chart.
+pub fn supports_label_callout(kind: ChartKind) -> bool {
+    !matches!(
+        kind,
+        ChartKind::Histogram
+            | ChartKind::Waterfall
+            | ChartKind::Funnel
+            | ChartKind::Treemap
+            | ChartKind::Sunburst
+            | ChartKind::BoxWhisker
+            | ChartKind::Stock
+            | ChartKind::Combo
+    )
+}
+
+/// Alternative text of a drawing object (Excel's Alt Text pane), stored on the object's
+/// `xdr:cNvPr`: `title`, `descr`, and the Office 2017 `adec:decorative` extension.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AltText {
+    pub title: String,
+    pub description: String,
+    /// Mark as decorative: screen readers skip the object.
+    pub decorative: bool,
+}
+
+impl AltText {
+    /// Longest title or description kept from a command, in characters.
+    pub const MAX_LEN: usize = 4096;
+
+    /// No title, no description and not decorative: nothing to write.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_empty() && self.description.is_empty() && !self.decorative
+    }
+}
+
+/// The Chart Styles gallery of a chart type: Excel's chart style id of its Style 1 and how many
+/// styles the gallery offers. Excel numbers a type's styles from its first id up (a clustered
+/// column's Style 1 is 201, a line's 227, a scatter's 240, a pie's 251), so Style `n` is
+/// `first + n - 1`. `None` for types GridCraft offers no gallery for.
+pub fn chart_style_family(kind: ChartKind) -> Option<(u32, u32)> {
+    use ChartKind::*;
+    match kind {
+        ColumnClustered | ColumnStacked | ColumnStacked100 | Combo => Some((201, 14)),
+        BarClustered | BarStacked | BarStacked100 => Some((216, 11)),
+        Line | LineMarkers | LineStacked => Some((227, 13)),
+        Scatter | ScatterLines => Some((240, 11)),
+        Pie => Some((251, 12)),
+        Area | AreaStacked | AreaStacked100 => Some((276, 10)),
+        _ => None,
+    }
+}
+
+impl Chart {
+    /// The Chart Styles gallery number (Style 1, Style 2…) the chart's style is, `None` for a
+    /// type without a gallery or a style id outside it (one read from a file).
+    pub fn gallery_style(&self) -> Option<u32> {
+        let (first, count) = chart_style_family(self.kind)?;
+        match self.chart_style {
+            None => Some(1),
+            Some(id) => id.checked_sub(first).map(|n| n + 1).filter(|n| *n <= count),
+        }
+    }
+
+    /// Whether the value axis runs across (a bar chart), so the horizontal axis's title is the
+    /// value axis's (`y_title`) and the vertical one's the category axis's (`x_title`).
+    pub fn value_axis_across(&self) -> bool {
+        matches!(self.kind, ChartKind::BarClustered | ChartKind::BarStacked | ChartKind::BarStacked100)
+    }
+
+    /// The title of the axis drawn across the bottom (`horizontal`) or up the side, as Excel's
+    /// Axis Titles ▸ Primary Horizontal and Primary Vertical name them.
+    pub fn axis_title(&self, horizontal: bool) -> Option<&str> {
+        if horizontal == self.value_axis_across() { self.y_title.as_deref() } else { self.x_title.as_deref() }
+    }
+
+    /// The field holding the title of the horizontal (`horizontal`) or vertical axis.
+    pub fn axis_title_mut(&mut self, horizontal: bool) -> &mut Option<String> {
+        if horizontal == self.value_axis_across() { &mut self.y_title } else { &mut self.x_title }
+    }
+
+    /// The chart style id saved in the chart's style part: the chosen one, or the type's Style 1.
+    pub fn chart_style_id(&self) -> Option<u32> {
+        self.chart_style.or_else(|| chart_style_family(self.kind).map(|(first, _)| first))
+    }
+
+    /// The data labels' position while it is one the chart type offers: a position kept from
+    /// another chart type (after Change Chart Type) falls back to the type's default.
+    pub fn label_position(&self) -> Option<LabelPos> {
+        self.label_parts.position.filter(|p| label_positions(self.kind).contains(p))
+    }
+
+    /// Whether the data labels are drawn as Data Callouts.
+    pub fn label_callout(&self) -> bool {
+        self.data_labels && self.label_parts.callout && supports_label_callout(self.kind)
+    }
+
+    /// Data tables belong to category-axis column, bar, line and area charts.
+    pub fn supports_data_table(&self) -> bool {
+        let eligible = |kind| {
+            matches!(
+                kind,
+                ChartKind::ColumnClustered
+                    | ChartKind::ColumnStacked
+                    | ChartKind::ColumnStacked100
+                    | ChartKind::BarClustered
+                    | ChartKind::BarStacked
+                    | ChartKind::BarStacked100
+                    | ChartKind::Line
+                    | ChartKind::LineMarkers
+                    | ChartKind::LineStacked
+                    | ChartKind::Area
+                    | ChartKind::AreaStacked
+                    | ChartKind::AreaStacked100
+            )
+        };
+        eligible(self.kind) || (self.kind == ChartKind::Combo && self.series.iter().all(|s| eligible(s.kind.unwrap_or(ChartKind::Line))))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     pub id: u32,
     pub anchor: Anchor,
-    /// Encoded bytes (PNG/JPEG), base64 in JSON.
-    #[serde(with = "crate::b64")]
-    pub data: Vec<u8>,
+    /// Encoded bytes (PNG/JPEG), base64 in JSON. Shared, so a copy of the sheet (an undo step)
+    /// doesn't copy the picture.
+    #[serde(with = "crate::b64::shared")]
+    pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
+    /// Alt Text description (`descr`).
     pub alt: String,
+    /// Alt Text title (`title`).
+    #[serde(default)]
+    pub alt_title: String,
+    /// Mark as decorative (`adec:decorative`).
+    #[serde(default)]
+    pub decorative: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,6 +993,9 @@ pub enum ShapeKind {
     /// A freehand ink stroke; `Shape::text` holds the points as `x,y;x,y;…` relative to the
     /// anchor (sheet points), `Shape::line` the ink colour and `fill` unused.
     Ink,
+    /// An equation: `Shape::text` holds its LaTeX source, `Shape::line` its ink colour
+    /// (`Color::Auto` for the sheet's text colour) and `Shape::math` its cached layout.
+    Equation,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -543,6 +1009,311 @@ pub struct Shape {
     /// Outline visibility and text formatting (DrawingML `a:ln`, `a:bodyPr`, `a:pPr`, `a:rPr`).
     #[serde(default)]
     pub format: ShapeFormat,
+    /// An equation's layout, rebuilt from `text` and never saved.
+    #[serde(skip)]
+    pub math: EquationCache,
+}
+
+/// The laid-out form of an equation's LaTeX source. It is derived data: rebuilt by
+/// [`EquationCache::refresh`] whenever the source changes, never saved, and ignored when shapes
+/// are compared. Painters read it and never lay equations out themselves, so nothing in a paint
+/// path can reach the layout engine.
+///
+/// An entry answers only for the source it was built from, compared in full: a hash match alone
+/// is not enough, so two sources whose hashes collide never share a layout. A source over
+/// [`gridcraft_math::MAX_SOURCE_BYTES`] never lays out, so [`EquationCache::get`] answers for it
+/// by its length alone, with [`gridcraft_math::SOURCE_TOO_LONG`], and an entry built from one holds
+/// neither the source nor its hash: a painter asking every frame about a source of megabytes read
+/// from a file does no work on it.
+#[derive(Clone, Debug, Default)]
+pub struct EquationCache {
+    /// A hash of the source the entry was built from (a quick first check).
+    key: u64,
+    /// The source's length in bytes.
+    len: usize,
+    /// The source itself, when it is within the length cap.
+    source: Option<std::sync::Arc<str>>,
+    layout: Option<Result<std::sync::Arc<gridcraft_math::MathList>, gridcraft_math::MathError>>,
+}
+
+impl PartialEq for EquationCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+fn source_key(src: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    #[cfg(test)]
+    equation_cache_tests::HASHES.with(|h| h.set(h.get() + 1));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    h.finish()
+}
+
+impl EquationCache {
+    /// Whether this entry was built from `src`. Over the cap the length is the match (an entry for
+    /// such a source is always the same error); within it, the hash and then the source itself.
+    fn holds(&self, src: &str) -> bool {
+        if self.layout.is_none() || self.len != src.len() {
+            return false;
+        }
+        if src.len() > gridcraft_math::MAX_SOURCE_BYTES {
+            return self.source.is_none();
+        }
+        self.key == source_key(src) && self.source.as_deref() == Some(src)
+    }
+
+    /// Makes this the entry for `src`, with `layout`. A source over the cap is neither copied nor
+    /// hashed.
+    fn store(&mut self, src: &str, layout: Result<std::sync::Arc<gridcraft_math::MathList>, gridcraft_math::MathError>) {
+        let within = src.len() <= gridcraft_math::MAX_SOURCE_BYTES;
+        self.key = if within { source_key(src) } else { 0 };
+        self.len = src.len();
+        self.source = within.then(|| std::sync::Arc::from(src));
+        self.layout = Some(layout);
+    }
+
+    /// The layout of `src`, or why it has none; `None` until [`EquationCache::refresh`] has run
+    /// for this source. A source over [`gridcraft_math::MAX_SOURCE_BYTES`] is answered at once,
+    /// whatever the entry holds, by its length alone.
+    pub fn get(&self, src: &str) -> Option<Result<&gridcraft_math::MathList, &gridcraft_math::MathError>> {
+        if src.len() > gridcraft_math::MAX_SOURCE_BYTES {
+            return Some(Err(&*gridcraft_math::SOURCE_TOO_LONG));
+        }
+        if !self.holds(src) {
+            return None;
+        }
+        self.layout.as_ref().map(|r| r.as_ref().map(|l| l.as_ref()))
+    }
+
+    /// Lays `src` out again unless the cache already holds its layout. True when it did.
+    pub fn refresh(&mut self, src: &str) -> bool {
+        if self.holds(src) {
+            return false;
+        }
+        self.store(src, gridcraft_math::layout(src).map(std::sync::Arc::new));
+        true
+    }
+
+    /// Records that `src` was not laid out, and why, without running the layout engine.
+    pub fn refuse(&mut self, src: &str, message: &str) {
+        self.store(src, Err(gridcraft_math::MathError { span: None, message: message.to_string() }));
+    }
+}
+
+/// What a form control on the sheet is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ControlKind {
+    #[default]
+    Button,
+    Slider,
+    Spin,
+}
+
+impl ControlKind {
+    /// The kind's name in the window: Button, Slider, Spin Button.
+    pub fn label(self) -> &'static str {
+        match self {
+            ControlKind::Button => "Button",
+            ControlKind::Slider => "Slider",
+            ControlKind::Spin => "Spin Button",
+        }
+    }
+}
+
+/// The largest value a slider or spin button takes (Excel's scroll bar limit). Values are whole
+/// numbers from 0 to this.
+pub const CONTROL_MAX: u32 = 30_000;
+
+/// What a button runs when it is pressed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ControlAction {
+    /// Runs a macro of the workbook on `input`, optionally sending its output to `output`.
+    Macro {
+        name: String,
+        #[serde(default)]
+        input: MacroInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    /// Runs one GridCraft command with fixed parameters.
+    Command {
+        id: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+}
+
+/// The range a button's macro runs on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MacroInput {
+    /// The selection when the button is pressed.
+    #[default]
+    Selection,
+    /// Always this range (`B2:D9` or `Data!B2:D9`).
+    Fixed(String),
+}
+
+/// A form control (button, slider, spin button) floating over the sheet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormControl {
+    pub id: u32,
+    pub kind: ControlKind,
+    pub anchor: Anchor,
+    /// The name shown in the Selection Pane (`Button 3`); empty means the kind and id.
+    pub name: String,
+    /// The caption of a button.
+    pub text: String,
+    /// The linked cell as reference text: `$B$2` on the control's own sheet, or `Sheet2!$B$2`.
+    /// Structural edits rewrite it like a formula reference.
+    pub link: Option<String>,
+    /// The current value of a slider or spin button (the linked cell holds it too).
+    pub value: u32,
+    pub min: u32,
+    pub max: u32,
+    /// Incremental change: one arrow click or arrow key.
+    pub step: u32,
+    /// Page change (sliders): a click on the track, or Page Up / Page Down.
+    pub page: u32,
+    /// A slider lies horizontally (false: vertically).
+    pub horizontal: bool,
+    /// What a button runs.
+    pub action: Option<ControlAction>,
+    /// Printed with the sheet.
+    pub print: bool,
+    /// Locked when the sheet is protected.
+    pub locked: bool,
+}
+
+impl Default for FormControl {
+    fn default() -> Self {
+        FormControl {
+            id: 0,
+            kind: ControlKind::default(),
+            anchor: Anchor::default(),
+            name: String::new(),
+            text: String::new(),
+            link: None,
+            value: 0,
+            min: 0,
+            max: 100,
+            step: 1,
+            page: 10,
+            horizontal: true,
+            action: None,
+            print: true,
+            locked: true,
+        }
+    }
+}
+
+impl FormControl {
+    /// The name shown for the control: its own, else `Button 3`, `Slider 4`, `Spin Button 5`.
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() { format!("{} {}", self.kind.label(), self.id) } else { self.name.clone() }
+    }
+
+    /// Checks the numbers of a slider or spin button: 0 ≤ min < max ≤ 30000, 1 ≤ step ≤ max − min,
+    /// and (sliders) page ≥ step. Each rule has its own message.
+    pub fn check_numbers(&self) -> Result<(), String> {
+        if self.kind == ControlKind::Button {
+            return Ok(());
+        }
+        if self.max > CONTROL_MAX {
+            return Err(format!("Maximum value can be at most {CONTROL_MAX}."));
+        }
+        if self.min > CONTROL_MAX {
+            return Err(format!("Minimum value must be a whole number from 0 to {CONTROL_MAX}."));
+        }
+        if self.min >= self.max {
+            return Err(format!("Maximum value ({}) must be greater than Minimum value ({}).", self.max, self.min));
+        }
+        if self.step < 1 {
+            return Err("Incremental change must be at least 1.".into());
+        }
+        let span = self.max - self.min;
+        if self.step > span {
+            return Err(format!("Incremental change ({}) can be at most Maximum minus Minimum ({span}).", self.step));
+        }
+        if self.kind == ControlKind::Slider {
+            if self.page < self.step {
+                return Err(format!("Page change ({}) must be at least the incremental change ({}).", self.page, self.step));
+            }
+            if self.page > CONTROL_MAX {
+                return Err(format!("Page change can be at most {CONTROL_MAX}."));
+            }
+        }
+        Ok(())
+    }
+
+    /// `v` clamped to min..max and snapped to the nearest step from min (max stays reachable).
+    pub fn snap(&self, v: f64) -> u32 {
+        let (min, max) = (self.min.min(CONTROL_MAX), self.max.min(CONTROL_MAX).max(self.min.min(CONTROL_MAX)));
+        if !v.is_finite() || v <= min as f64 {
+            return min;
+        }
+        if v >= max as f64 {
+            return max;
+        }
+        let step = self.step.max(1) as f64;
+        let snapped = (min as f64 + ((v - min as f64) / step).round() * step).clamp(min as f64, max as f64);
+        // When the step doesn't divide the range, the maximum is a stop of its own.
+        if (max as f64 - v).abs() < (snapped - v).abs() { max } else { snapped as u32 }
+    }
+}
+
+/// The kinds of floating object a sheet holds. Commands name an object by kind and
+/// workbook-unique id (`{kind: "chart", id}`); [`ObjKind::name`] is that parameter's spelling.
+/// Equations are stored as shapes ([`ShapeKind::Equation`]) but select, open and delete as their
+/// own kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjKind {
+    Chart,
+    Image,
+    Shape,
+    Slicer,
+    Equation,
+    Control,
+}
+
+impl ObjKind {
+    pub const ALL: [ObjKind; 6] = [ObjKind::Chart, ObjKind::Image, ObjKind::Shape, ObjKind::Slicer, ObjKind::Equation, ObjKind::Control];
+
+    /// The name used in command parameters.
+    pub fn name(self) -> &'static str {
+        match self {
+            ObjKind::Chart => "chart",
+            ObjKind::Image => "image",
+            ObjKind::Shape => "shape",
+            ObjKind::Slicer => "slicer",
+            ObjKind::Equation => "equation",
+            ObjKind::Control => "control",
+        }
+    }
+
+    /// The kind named `s` (any letter case).
+    pub fn parse(s: &str) -> Option<ObjKind> {
+        ObjKind::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// One floating object on a sheet: its kind and its workbook-unique id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ObjRef {
+    pub kind: ObjKind,
+    pub id: u32,
+}
+
+impl ObjRef {
+    pub fn new(kind: ObjKind, id: u32) -> ObjRef {
+        ObjRef { kind, id }
+    }
 }
 
 /// Horizontal alignment of a shape's text (`a:pPr algn`).
@@ -603,6 +1374,32 @@ pub struct Sparkline {
     pub kind: SparklineKind,
     pub color: Color,
     pub markers: bool,
+    /// Sparkline ▸ Show ▸ High Point (頂点 (山)): the highest point drawn in its own colour
+    /// (`x14:sparklineGroup high`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub high: bool,
+    /// Sparkline ▸ Show ▸ Low Point (頂点 (谷)) (`low`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low: bool,
+    /// Sparklines with the same non-zero group were made together (Create Sparklines over a
+    /// location range) and are saved as one `x14:sparklineGroup`; 0 is a group of its own.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub group: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Sparkline {
+    /// The colour of the high point (Sparkline ▸ High Point) and of the low point: the theme's
+    /// second accent, so both stand out from the first accent's line.
+    pub const HIGH_COLOR: Color = Color::Theme(5, 0);
+    pub const LOW_COLOR: Color = Color::Theme(5, 0);
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 // ---------------------------------------------------------------- filter & sort
@@ -620,12 +1417,26 @@ pub enum FilterCriterion {
         b: Option<(String, String)>,
         and: bool,
     },
+    /// Top 10: the `count` largest (or smallest with `bottom`) items, or percent of the items.
+    /// `filter_val` is the cut-off value found when the filter was last applied (`filterVal`).
     Top10 {
         bottom: bool,
         percent: bool,
         count: u32,
+        #[serde(default)]
+        filter_val: Option<f64>,
     },
-    AboveAverage(bool),
+    /// A dynamic filter (`dynamicFilter`): `kind` is the file's type name (`aboveAverage`,
+    /// `belowAverage`, `today`, `thisMonth`, `yearToDate`, `Q1`–`Q4`, `M1`–`M12`, …). `val` and
+    /// `max_val` are what the filter resolved to when last applied: the average for the average
+    /// filters, and the half-open date span `[val, max_val)` for the relative date periods.
+    Dynamic {
+        kind: String,
+        #[serde(default)]
+        val: Option<f64>,
+        #[serde(default)]
+        max_val: Option<f64>,
+    },
     FillColor(Color),
     FontColor(Color),
     /// Rows whose cell shows icon `id` (0-based; `None` = no icon) of conditional-format icon set
@@ -634,6 +1445,67 @@ pub enum FilterCriterion {
         set: String,
         id: Option<u32>,
     },
+}
+
+/// The `dynamicFilter` types Excel writes for AutoFilters, as they appear in the file.
+pub const DYNAMIC_FILTER_TYPES: &[&str] = &[
+    "aboveAverage",
+    "belowAverage",
+    "tomorrow",
+    "today",
+    "yesterday",
+    "nextWeek",
+    "thisWeek",
+    "lastWeek",
+    "nextMonth",
+    "thisMonth",
+    "lastMonth",
+    "nextQuarter",
+    "thisQuarter",
+    "lastQuarter",
+    "nextYear",
+    "thisYear",
+    "lastYear",
+    "yearToDate",
+    "Q1",
+    "Q2",
+    "Q3",
+    "Q4",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M5",
+    "M6",
+    "M7",
+    "M8",
+    "M9",
+    "M10",
+    "M11",
+    "M12",
+];
+
+/// One custom AutoFilter condition in the form the file stores: `op` is `=`, `<>`, `<`, `<=`,
+/// `>` or `>=`, and the text operators become wildcards on the value, as Excel writes them
+/// (begins with `abc` → `= abc*`, contains → `= *abc*`, does not contain → `<> *abc*`). Excel's
+/// operator names (`greaterThanOrEqual`, …) are accepted too. `None` for an unknown operator.
+pub fn custom_filter_condition(op: &str, value: &str) -> Option<(String, String)> {
+    let (op, value) = match op.trim() {
+        "=" | "" | "equal" | "equals" => ("=", value.to_string()),
+        "<>" | "notEqual" | "doesNotEqual" => ("<>", value.to_string()),
+        ">" | "greaterThan" => (">", value.to_string()),
+        ">=" | "greaterThanOrEqual" => (">=", value.to_string()),
+        "<" | "lessThan" => ("<", value.to_string()),
+        "<=" | "lessThanOrEqual" => ("<=", value.to_string()),
+        "beginsWith" => ("=", format!("{value}*")),
+        "notBeginsWith" | "doesNotBeginWith" => ("<>", format!("{value}*")),
+        "endsWith" => ("=", format!("*{value}")),
+        "notEndsWith" | "doesNotEndWith" => ("<>", format!("*{value}")),
+        "contains" => ("=", format!("*{value}*")),
+        "notContains" | "doesNotContain" => ("<>", format!("*{value}*")),
+        _ => return None,
+    };
+    Some((op.to_string(), value))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -661,390 +1533,138 @@ pub struct Slicer {
     pub selected: Option<Vec<String>>,
     /// Number of button columns in the layout (Excel default 1).
     pub columns: u32,
+    /// The id of the PivotTable this slicer filters, in place of a table: `column` is then
+    /// that PivotTable's source field, and the selection lives in the PivotTable's filter on
+    /// it (so `selected` is not used).
+    #[serde(default)]
+    pub pivot: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Orientation {
-    #[default]
-    Portrait,
-    Landscape,
-}
+#[cfg(test)]
+mod trendline_forecast_tests {
+    use super::Trendline;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PrintSettings {
-    pub orientation: Orientation,
-    /// Paper size name (`Letter`, `A4`, `Legal`…).
-    pub paper: String,
-    /// Margins in inches: left, right, top, bottom, header, footer.
-    pub margins: [f32; 6],
-    pub print_area: Option<RangeRef>,
-    pub title_rows: Option<(u32, u32)>,
-    pub title_cols: Option<(u32, u32)>,
-    /// Percent scale, or fit to pages (wide, tall).
-    pub scale: u16,
-    pub fit_to: Option<(u16, u16)>,
-    pub gridlines: bool,
-    pub headings: bool,
-    pub center_h: bool,
-    pub center_v: bool,
-    /// The header and footer of odd pages, and of every page unless the variants below apply.
-    pub header: String,
-    pub footer: String,
-    pub row_breaks: Vec<u32>,
-    pub col_breaks: Vec<u32>,
-    /// Different First Page: the sheet's first printed page uses `first_header`/`first_footer`.
-    #[serde(default)]
-    pub different_first: bool,
-    /// Different Odd & Even Pages: even-numbered pages use `even_header`/`even_footer`.
-    #[serde(default)]
-    pub different_odd_even: bool,
-    #[serde(default)]
-    pub first_header: String,
-    #[serde(default)]
-    pub first_footer: String,
-    #[serde(default)]
-    pub even_header: String,
-    #[serde(default)]
-    pub even_footer: String,
-    /// Scale with Document / Align with Page Margins (both on unless a file turned them off).
-    #[serde(default = "yes")]
-    pub hf_scale_with_doc: bool,
-    #[serde(default = "yes")]
-    pub hf_align_with_margins: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// Which header/footer pair a printed page uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HfPage {
-    Odd,
-    Even,
-    First,
-}
-
-impl HfPage {
-    pub fn id(self) -> &'static str {
-        match self {
-            HfPage::Odd => "odd",
-            HfPage::Even => "even",
-            HfPage::First => "first",
-        }
-    }
-    pub fn parse(id: &str) -> Option<HfPage> {
-        match id {
-            "odd" | "all" => Some(HfPage::Odd),
-            "even" => Some(HfPage::Even),
-            "first" => Some(HfPage::First),
-            _ => None,
-        }
+    #[test]
+    fn clamp_forecast_bounds_hostile_values() {
+        assert_eq!(Trendline::clamp_forecast(2.5), 2.5);
+        assert_eq!(Trendline::clamp_forecast(0.0), 0.0);
+        assert_eq!(Trendline::clamp_forecast(-4.0), 0.0);
+        assert_eq!(Trendline::clamp_forecast(f64::NAN), 0.0);
+        assert_eq!(Trendline::clamp_forecast(f64::INFINITY), 0.0);
+        assert_eq!(Trendline::clamp_forecast(f64::NEG_INFINITY), 0.0);
+        assert_eq!(Trendline::clamp_forecast(1e300), Trendline::MAX_FORECAST);
     }
 }
 
-impl PrintSettings {
-    /// The pair used by page `number` (1-based, as `&P` prints it); `first` is the sheet's first page.
-    pub fn hf_page(&self, first: bool, number: usize) -> HfPage {
-        if self.different_first && first {
-            HfPage::First
-        } else if self.different_odd_even && number.is_multiple_of(2) {
-            HfPage::Even
-        } else {
-            HfPage::Odd
-        }
-    }
-    /// The header (`footer` false) or footer of a page kind.
-    pub fn hf(&self, page: HfPage, footer: bool) -> &String {
-        match (page, footer) {
-            (HfPage::Odd, false) => &self.header,
-            (HfPage::Odd, true) => &self.footer,
-            (HfPage::Even, false) => &self.even_header,
-            (HfPage::Even, true) => &self.even_footer,
-            (HfPage::First, false) => &self.first_header,
-            (HfPage::First, true) => &self.first_footer,
-        }
-    }
-    pub fn hf_mut(&mut self, page: HfPage, footer: bool) -> &mut String {
-        match (page, footer) {
-            (HfPage::Odd, false) => &mut self.header,
-            (HfPage::Odd, true) => &mut self.footer,
-            (HfPage::Even, false) => &mut self.even_header,
-            (HfPage::Even, true) => &mut self.even_footer,
-            (HfPage::First, false) => &mut self.first_header,
-            (HfPage::First, true) => &mut self.first_footer,
-        }
-    }
-    /// Any header or footer text at all (on any kind of page).
-    pub fn has_header_footer(&self) -> bool {
-        [&self.header, &self.footer, &self.first_header, &self.first_footer, &self.even_header, &self.even_footer].iter().any(|t| !t.is_empty())
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Default for PrintSettings {
-    fn default() -> Self {
-        PrintSettings {
-            orientation: Orientation::Portrait,
-            paper: "Letter".into(),
-            margins: [0.7, 0.7, 0.75, 0.75, 0.3, 0.3],
-            print_area: None,
-            title_rows: None,
-            title_cols: None,
-            scale: 100,
-            fit_to: None,
+    #[test]
+    fn chart_without_hole_size_keeps_the_legacy_hole() {
+        let chart = Chart {
+            id: 1,
+            kind: ChartKind::Doughnut,
+            anchor: Anchor::default(),
+            title: None,
+            series: vec![],
+            legend: LegendPos::Right,
+            data_labels: false,
+            data_table: None,
             gridlines: false,
-            headings: false,
-            center_h: false,
-            center_v: false,
-            header: String::new(),
-            footer: String::new(),
-            row_breaks: vec![],
-            col_breaks: vec![],
-            different_first: false,
-            different_odd_even: false,
-            first_header: String::new(),
-            first_footer: String::new(),
-            even_header: String::new(),
-            even_footer: String::new(),
-            hf_scale_with_doc: true,
-            hf_align_with_margins: true,
+            style: 1,
+            hole_size: 75,
+            first_slice_angle: 0,
+            x_title: None,
+            y_title: None,
+            source: None,
+            by_rows: false,
+            pivot: None,
+            alt_text: Default::default(),
+            label_parts: Default::default(),
+            auto_title: false,
+            title_overlay: false,
+            chart_style: None,
+            y2_title: None,
+            bins: None,
+            pivot_buttons: Default::default(),
+        };
+        let mut json = serde_json::to_value(&chart).expect("serialize chart");
+        json.as_object_mut().expect("chart object").remove("hole_size");
+        let legacy: Chart = serde_json::from_value(json).expect("deserialize legacy chart");
+        assert_eq!(legacy.hole_size, 50, "documents saved before hole_size existed keep the old 50% hole");
+        assert_eq!(chart.hole_size, 75, "new charts keep Excel's 75% default");
+    }
+}
+
+#[cfg(test)]
+mod equation_cache_tests {
+    use super::{EquationCache, source_key};
+
+    thread_local! {
+        /// How many sources `source_key` has hashed on this thread.
+        pub(super) static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn glyphs(c: &EquationCache, src: &str) -> Option<String> {
+        let list = c.get(src)?.ok()?;
+        Some(list.items.iter().filter_map(|i| if let gridcraft_math::Item::Glyph(g) = i { Some(g.ch) } else { None }).collect())
+    }
+
+    #[test]
+    fn a_hash_collision_never_returns_another_sources_layout() {
+        let (a, b) = ("x^2", "y^3");
+        let mut c = EquationCache::default();
+        assert!(c.refresh(a));
+        assert_eq!(glyphs(&c, a).as_deref(), Some("x2"));
+        // Forge a collision: the entry claims `b`'s hash; `b` has `a`'s length, so only the
+        // full comparison tells them apart.
+        c.key = source_key(b);
+        assert!(c.get(b).is_none(), "`b` is a miss, not `a`'s layout");
+        assert!(c.refresh(b), "`b` is laid out afresh");
+        assert_eq!(glyphs(&c, b).as_deref(), Some("y3"));
+        assert!(c.get(a).is_none(), "the entry is `b`'s now");
+        // A refusal does not answer for a colliding source either.
+        c.refuse(a, "not laid out");
+        c.key = source_key(b);
+        assert!(c.get(b).is_none());
+    }
+
+    #[test]
+    fn sources_over_the_cap_are_not_copied_hashed_or_laid_out() {
+        let long = "x".repeat(gridcraft_math::MAX_SOURCE_BYTES + 1);
+        let mut c = EquationCache::default();
+        HASHES.with(|h| h.set(0));
+        assert!(matches!(c.get(&long), Some(Err(e)) if e.message.contains("4096")), "answered before any refresh");
+        assert!(c.refresh(&long));
+        assert!(c.source.is_none(), "an over-cap source is not kept");
+        assert_eq!(c.key, 0, "nor hashed");
+        assert!(matches!(c.get(&long), Some(Err(_))));
+        assert!(!c.refresh(&long), "still cached");
+        let other = "y".repeat(gridcraft_math::MAX_SOURCE_BYTES + 1);
+        assert!(matches!(c.get(&other), Some(Err(_))), "another over-cap source gets the same answer");
+        assert_eq!(HASHES.with(|h| h.get()), 0, "nothing over the cap is hashed");
+        // Within the cap the lookup is unchanged: a hash, then the source compared in full.
+        assert!(c.refresh("x"));
+        assert!(c.get("x").is_some_and(|r| r.is_ok()));
+        assert!(HASHES.with(|h| h.get()) >= 2);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // tests run only off wasm, where the clock exists
+    fn a_source_of_a_megabyte_is_looked_up_without_being_read() {
+        // The sheet painter asks the cache every frame and the PDF export every draw; a source
+        // read from a file can be megabytes, and the lookup must not scan it each time.
+        let big = "l".repeat(1 << 20);
+        let mut c = EquationCache::default();
+        c.refuse(&big, "budget");
+        HASHES.with(|h| h.set(0));
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(matches!(c.get(&big), Some(Err(_))));
         }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SheetProtection {
-    /// Hash of the password (Excel-compatible, written to XLSX `sheetProtection`; never the
-    /// password itself).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<crate::PasswordHash>,
-    /// The internal hash older GridCraft JSON workbooks stored ([`password_hash`]); still
-    /// verified when unprotecting, never written for new passwords.
-    #[serde(rename = "password_hash", default, skip_serializing_if = "Option::is_none")]
-    pub legacy_password_hash: Option<u64>,
-    pub select_locked: bool,
-    pub select_unlocked: bool,
-    pub format_cells: bool,
-    pub format_columns: bool,
-    pub format_rows: bool,
-    pub insert_columns: bool,
-    pub insert_rows: bool,
-    pub delete_columns: bool,
-    pub delete_rows: bool,
-    pub sort: bool,
-    pub autofilter: bool,
-}
-
-/// Review › Allow Edit Ranges: cells that stay editable on a protected sheet, with or without a
-/// password (XLSX `<protectedRange>`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EditRange {
-    pub title: String,
-    pub ranges: Vec<RangeRef>,
-    pub password: Option<crate::PasswordHash>,
-    /// Windows permissions (`securityDescriptor`), kept as read from the file.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub security_descriptor: Option<String>,
-}
-
-impl EditRange {
-    pub fn contains(&self, c: CellRef) -> bool {
-        self.ranges.iter().any(|r| r.contains(c))
-    }
-}
-
-/// The non-cryptographic password hash older GridCraft versions stored for sheet protection
-/// (only verified now, see [`SheetProtection::legacy_password_hash`]).
-pub fn password_hash(pw: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325 ^ 0x5348_4545_5443;
-    for b in pw.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-/// Outline grouping info for a row or column.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LineInfo {
-    /// Size in points; `None` = default (rows auto-fit to content).
-    pub size: Option<f32>,
-    pub hidden: bool,
-    pub outline: u8,
-    pub collapsed: bool,
-    pub style: Option<crate::style::StyleId>,
-    /// The size was set by the user (rows): automatic heights follow the content.
-    #[serde(default)]
-    pub custom: bool,
-}
-
-// ---------------------------------------------------------------- pivot tables
-
-/// How a PivotTable lays out its row fields.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PivotLayout {
-    /// All row fields in one column, inner items indented ("Row Labels" header).
-    #[default]
-    Compact,
-    /// One column per row field; each item on its own row.
-    Outline,
-    /// One column per row field; inner items start on their parent's row, totals below.
-    Tabular,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PivotSort {
-    #[default]
-    Asc,
-    Desc,
-    /// Source order (first appearance).
-    None,
-}
-
-/// Grouping of a date field (values are date serials).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PivotDateGroup {
-    #[default]
-    None,
-    Years,
-    Quarters,
-    Months,
-    Days,
-}
-
-/// A field placed in the Rows or Columns area.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PivotField {
-    /// Source column header name.
-    pub source_col: String,
-    pub sort: PivotSort,
-    pub date_group: PivotDateGroup,
-    /// Item labels whose detail is hidden (collapsed).
-    pub collapsed_items: Vec<String>,
-}
-
-/// Summarize-values-by function.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PivotFunc {
-    #[default]
-    Sum,
-    Count,
-    Average,
-    Max,
-    Min,
-    Product,
-    CountNumbers,
-    StdDev,
-    StdDevP,
-    Var,
-    VarP,
-}
-
-/// Show-values-as transform.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PivotShowAs {
-    #[default]
-    Normal,
-    PercentOfGrandTotal,
-    PercentOfColumnTotal,
-    PercentOfRowTotal,
-    /// Running total in the first row field.
-    RunningTotal,
-    /// Rank largest to smallest among sibling row items.
-    Rank,
-}
-
-/// A field in the Values area.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PivotValue {
-    pub source_col: String,
-    pub func: PivotFunc,
-    /// Caption, e.g. "Sum of Sales".
-    pub name: String,
-    pub show_as: PivotShowAs,
-    pub number_format: Option<String>,
-}
-
-/// A report filter (or, for a field also in Rows/Columns, its hidden-items filter).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PivotFilter {
-    pub source_col: String,
-    /// Item labels shown; `None` = all.
-    pub selected: Option<Vec<String>>,
-}
-
-/// A PivotTable: its definition plus where its output was last written. The output itself is
-/// static cell values and styles on the sheet, rewritten on every refresh.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PivotTable {
-    pub id: u32,
-    pub name: String,
-    /// Source: range formula text (`Sheet1!$A$1:$E$200`), a table name or a defined name.
-    pub source: String,
-    /// Top-left of the output body on the pivot's sheet.
-    pub anchor: CellRef,
-    pub rows: Vec<PivotField>,
-    pub columns: Vec<PivotField>,
-    pub values: Vec<PivotValue>,
-    pub filters: Vec<PivotFilter>,
-    pub layout: PivotLayout,
-    /// Grand total for each row (the "Grand Total" column), like Excel's "On for Rows".
-    pub grand_totals_rows: bool,
-    /// Grand total for each column (the "Grand Total" row), like Excel's "On for Columns".
-    pub grand_totals_cols: bool,
-    pub subtotals: bool,
-    /// Subtotals at the top of each group (Compact/Outline); otherwise below it.
-    pub subtotals_top: bool,
-    pub style: String,
-    pub show_headers: bool,
-    /// Area written by the last refresh.
-    pub last_range: Option<RangeRef>,
-    /// Calculated fields, usable in the Values area by name.
-    pub calculated_fields: Vec<PivotCalcField>,
-    /// The Σ Values pseudo-field (it exists with two or more value fields) sits in Rows rather
-    /// than Columns (Excel's "values on rows").
-    pub values_on_rows: bool,
-    /// Position of Σ Values among the row fields (`None` = after the last). Only used with
-    /// `values_on_rows`: in Columns Σ Values always comes after the last column field.
-    pub values_position: Option<usize>,
-}
-
-/// A calculated field: a formula over other fields (`=Sales*0.1`, `='Unit Price'*Units`). As in
-/// Excel, it is evaluated on the sums of the fields it names for each report cell, not per record.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PivotCalcField {
-    pub name: String,
-    /// Formula text, starting with `=`.
-    pub formula: String,
-}
-
-impl Default for PivotTable {
-    fn default() -> Self {
-        PivotTable {
-            id: 0,
-            name: "PivotTable1".into(),
-            source: String::new(),
-            anchor: CellRef::default(),
-            rows: vec![],
-            columns: vec![],
-            values: vec![],
-            filters: vec![],
-            layout: PivotLayout::Compact,
-            grand_totals_rows: true,
-            grand_totals_cols: true,
-            subtotals: true,
-            subtotals_top: true,
-            style: "PivotStyleLight16".into(),
-            show_headers: true,
-            last_range: None,
-            calculated_fields: vec![],
-            values_on_rows: false,
-            values_position: None,
-        }
+        let took = start.elapsed();
+        assert_eq!(HASHES.with(|h| h.get()), 0, "a thousand lookups read nothing");
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
     }
 }

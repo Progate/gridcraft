@@ -1,10 +1,13 @@
 //! Formatting: Home › Font, Alignment, Number, Styles, Cells › Format.
 
 use gridcraft_core::{CellRef, RangeRef};
-use gridcraft_model::*;
+use gridcraft_model::{BorderLine, BorderStyle, Borders, Color, Fill, HAlign, NumFmt, Style, StyleId, Theme, Underline, VAlign, VertAlign};
 use serde_json::{Value as Json, json};
 
-use super::*;
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, ok, parse_lines, split_sheet, str_param,
+    target_ranges, target_sheet,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -82,13 +85,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Format Cells…",
             ["Home", "Cells", "Format"],
             Some("Cmd+1"),
-            "{range?, style: {font?, fill?, borders?, align?, numFmt?, protection?}} (partial Style JSON merged in)",
+            "{range?, style?: {font?, fill?, borders?, align?: {reading_order?: Context|LeftToRight|RightToLeft|null, ...}, numFmt?, protection?}, edges?: {top?, bottom?, left?, right?, insideHorizontal?, insideVertical?, diagonalUp?, diagonalDown?: \"none\" | \"thin\" | {style, color?}}} (partial Style JSON merged in; null clears reading_order; edges set the Border tab's lines on the selection's outline and between its cells)",
             has_doc,
             format_cells
         ),
         // Alignment
-        cmd!("home.alignLeft", "Align Left", ["Home", "Alignment"], Some("Cmd+L"), "{range?}", has_doc, |s, p| halign(s, p, HAlign::Left)),
-        cmd!("home.alignCenter", "Center", ["Home", "Alignment"], Some("Cmd+E"), "{range?}", has_doc, |s, p| halign(s, p, HAlign::Center)),
+        CommandSpec {
+            shortcut_mac: Some("Cmd+L"),
+            ..cmd!("home.alignLeft", "Align Left", ["Home", "Alignment"], Some("Cmd+L"), "{range?}", has_doc, |s, p| halign(s, p, HAlign::Left))
+        },
+        CommandSpec {
+            shortcut_mac: Some("Cmd+E"),
+            ..cmd!("home.alignCenter", "Center", ["Home", "Alignment"], Some("Cmd+E"), "{range?}", has_doc, |s, p| halign(s, p, HAlign::Center))
+        },
         cmd!("home.alignRight", "Align Right", ["Home", "Alignment"], None, "{range?}", has_doc, |s, p| halign(s, p, HAlign::Right)),
         cmd!("home.justify", "Justify", ["Home", "Alignment"], None, "{range?}", has_doc, |s, p| halign(s, p, HAlign::Justify)),
         cmd!("home.alignTop", "Top Align", ["Home", "Alignment"], None, "{range?}", has_doc, |s, p| valign(s, p, VAlign::Top)),
@@ -115,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Orientation",
             ["Home", "Alignment"],
             None,
-            "{range?, angle: -90..90 | \"vertical\" | \"counterclockwise\" | \"clockwise\" | \"up\" | \"down\" | 0}",
+            "{range?, angle: -90..90 | \"vertical\" | \"counterclockwise\" | \"clockwise\" | \"up\" | \"down\" | 0, toggle?: bool (the active cell's angle again returns to 0)}",
             has_doc,
             orientation
         ),
@@ -133,11 +142,37 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             number_format
         ),
-        cmd!("home.accounting", "Accounting Number Format", ["Home", "Number"], None, "{range?, symbol?: \"$\"}", has_doc, |s, p| set_fmt(
-            s, p, ACCOUNTING
-        )),
+        cmd!(
+            "home.accounting",
+            "Accounting Number Format",
+            ["Home", "Number"],
+            None,
+            "{range?, symbol?: \"$\"} (default: the region's currency; in ja-JP yen with no decimals)",
+            has_doc,
+            accounting
+        ),
         cmd!("home.percent", "Percent Style", ["Home", "Number"], Some("Ctrl+Shift+%"), "{range?}", has_doc, |s, p| set_fmt(s, p, "0%")),
-        cmd!("home.comma", "Comma Style", ["Home", "Number"], None, "{range?}", has_doc, |s, p| set_fmt(s, p, COMMA)),
+        cmd!(
+            "home.comma",
+            "Comma Style",
+            ["Home", "Number"],
+            None,
+            "{range?} (in the ja-JP region Japanese Excel's 桁区切りスタイル, with no decimals)",
+            has_doc,
+            |s, p| {
+                let code = format_code_in("Comma", region_of(s));
+                set_fmt(s, p, code)
+            }
+        ),
+        cmd!(
+            "home.deleteNumberFormat",
+            "Delete Number Format",
+            [],
+            None,
+            "{code: \"0.000\"} (Format Cells › Custom › Delete: cells in that format return to General)",
+            has_doc,
+            delete_number_format
+        ),
         cmd!("home.increaseDecimal", "Increase Decimal", ["Home", "Number"], None, "{range?}", has_doc, |s, p| decimals(s, p, 1)),
         cmd!("home.decreaseDecimal", "Decrease Decimal", ["Home", "Number"], None, "{range?}", has_doc, |s, p| decimals(s, p, -1)),
         // Styles
@@ -156,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Row Height…",
             ["Home", "Cells", "Format"],
             None,
-            "{rows?: \"2:5\" | \"2:2,4:5\", height: 20 (points on screen)}",
+            "{sheet?, rows?: \"2:5\" | \"2:2,4:5\" | \"Sheet2!2:5\", height: 20 (pixels) | points: 15}",
             has_doc,
             row_height
         ),
@@ -165,28 +200,34 @@ pub fn specs() -> Vec<CommandSpec> {
             "Column Width…",
             ["Home", "Cells", "Format"],
             None,
-            "{cols?: \"B:D\" | \"B:B,D:F\", width: 64 (points) | chars: 8.43}",
+            "{sheet?, cols?: \"B:D\" | \"B:B,D:F\" | \"Sheet2!B:D\", width: 64 (pixels) | chars: 8.43}",
             has_doc,
             col_width
         ),
-        cmd!("home.autofitRowHeight", "AutoFit Row Height", ["Home", "Cells", "Format"], None, "{rows?}", has_doc, autofit_rows),
-        cmd!("home.autofitColumnWidth", "AutoFit Column Width", ["Home", "Cells", "Format"], None, "{cols?}", has_doc, autofit_cols),
-        cmd!("home.defaultWidth", "Default Width…", ["Home", "Cells", "Format"], None, "{width: 64}", has_doc, default_width),
-        cmd!("home.hideRows", "Hide Rows", ["Home", "Cells", "Format", "Hide & Unhide"], Some("Cmd+9"), "{rows?}", has_doc, |s, p| hide(
+        cmd!("home.autofitRowHeight", "AutoFit Row Height", ["Home", "Cells", "Format"], None, "{sheet?, rows?}", has_doc, autofit_rows),
+        cmd!("home.autofitColumnWidth", "AutoFit Column Width", ["Home", "Cells", "Format"], None, "{sheet?, cols?}", has_doc, autofit_cols),
+        cmd!("home.defaultWidth", "Default Width…", ["Home", "Cells", "Format"], None, "{sheet?, width: 64 (pixels)}", has_doc, default_width),
+        cmd!("home.hideRows", "Hide Rows", ["Home", "Cells", "Format", "Hide & Unhide"], Some("Cmd+9"), "{sheet?, rows?}", has_doc, |s, p| hide(
             s, p, true, true
         )),
-        cmd!("home.hideColumns", "Hide Columns", ["Home", "Cells", "Format", "Hide & Unhide"], Some("Cmd+0"), "{cols?}", has_doc, |s, p| hide(
-            s, p, false, true
-        )),
-        cmd!("home.unhideRows", "Unhide Rows", ["Home", "Cells", "Format", "Hide & Unhide"], Some("Cmd+Shift+9"), "{rows?}", has_doc, |s, p| hide(
-            s, p, true, false
-        )),
+        cmd!("home.hideColumns", "Hide Columns", ["Home", "Cells", "Format", "Hide & Unhide"], Some("Cmd+0"), "{sheet?, cols?}", has_doc, |s, p| {
+            hide(s, p, false, true)
+        }),
+        cmd!(
+            "home.unhideRows",
+            "Unhide Rows",
+            ["Home", "Cells", "Format", "Hide & Unhide"],
+            Some("Cmd+Shift+9"),
+            "{sheet?, rows?}",
+            has_doc,
+            |s, p| hide(s, p, true, false)
+        ),
         cmd!(
             "home.unhideColumns",
             "Unhide Columns",
             ["Home", "Cells", "Format", "Hide & Unhide"],
             Some("Cmd+Shift+0"),
-            "{cols?}",
+            "{sheet?, cols?}",
             has_doc,
             |s, p| hide(s, p, false, false)
         ),
@@ -201,6 +242,33 @@ pub fn specs() -> Vec<CommandSpec> {
 
 const ACCOUNTING: &str = "_(\"$\"* #,##0.00_);_(\"$\"* \\(#,##0.00\\);_(\"$\"* \"-\"??_);_(@_)";
 const COMMA: &str = "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)";
+/// Japanese Excel's Accounting format (built-in 42 there): yen, no decimals, `-` before a negative.
+pub const ACCOUNTING_JA: &str = "_ \"¥\"* #,##0_ ;_ \"¥\"* \\-#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ ";
+/// Japanese Excel's Comma Style (桁区切りスタイル, built-in 41 there): no decimals.
+pub const COMMA_JA: &str = "_ * #,##0_ ;_ * \\-#,##0_ ;_ * \"-\"_ ;_ @_ ";
+/// Japanese Excel's Currency format (built-in 5 there), as a typed `¥1,280` gets it.
+pub const CURRENCY_JA: &str = gridcraft_core::parse::JA_YEN;
+
+/// Accounting Number Format with the currency symbol to use (Excel's own button takes the system
+/// currency; `symbol` is how the control channel picks another one, e.g. `"L"` for lempiras).
+fn accounting(s: &mut Session, p: &Json) -> Result<Json> {
+    let japanese = s.active().is_some_and(|d| d.wb.region.is_japanese());
+    if japanese && str_param(p, "symbol").is_none_or(|sym| sym == "¥") {
+        return set_fmt(s, p, ACCOUNTING_JA);
+    }
+    let symbol = str_param(p, "symbol").unwrap_or("$");
+    // The symbol goes into a quoted literal: a quote or a backslash would end it, and a control
+    // character would reach the format's text as-is.
+    if symbol.contains(['"', '\\']) || symbol.chars().any(char::is_control) {
+        return Err(bad("home.accounting", "the symbol can't contain a quote, a backslash or a control character"));
+    }
+    set_fmt(s, p, &accounting_format(symbol))
+}
+
+fn accounting_format(symbol: &str) -> String {
+    let symbol = format!("\"{symbol}\"");
+    format!("_({symbol}* #,##0.00_);_({symbol}* \\(#,##0.00\\);_({symbol}* \"-\"??_);_(@_)")
+}
 
 fn with(p: &Json, key: &str, v: Json) -> Json {
     let mut m = p.as_object().cloned().unwrap_or_default();
@@ -212,12 +280,31 @@ fn with(p: &Json, key: &str, v: Json) -> Json {
 pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let ranges = target_ranges(s, p)?;
+    let guarded = s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.is_some());
     if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.as_ref().is_some_and(|pr| !pr.format_cells)) {
         return Err(EngineError::Other("The cell or chart you're trying to change is on a protected sheet.".into()));
     }
-    edit(s, |cx| {
+    edit(s, |cx| style_ranges(cx, sheet, &ranges, guarded, &f).map(|()| Json::Null))
+}
+
+/// [`apply_style`]'s edit: `f` applied to every cell of `ranges` on `sheet` (and to the line
+/// formats of whole rows and columns), inside an edit already open.
+fn style_ranges(cx: &mut super::Ctx, sheet: usize, ranges: &[RangeRef], guarded: bool, f: &impl Fn(&mut Style)) -> Result<()> {
+    {
+        // Formatting on a protected sheet keeps the cell's permission flags: a format call
+        // that flips `locked` from the format permission would authorize content edits that
+        // the password should still gate, so those flags may not change (Excel keeps that
+        // checkbox disabled while the sheet is protected).
+        const FLAG_GUARD: &str = "You can't change cell protection on a protected sheet. Unprotect it first.";
+        macro_rules! guard_flags {
+            ($old:expr, $new:expr) => {
+                if guarded && cx.wb.styles.get($old).protection != cx.wb.styles.get($new).protection {
+                    return Err(EngineError::Other(FLAG_GUARD.into()));
+                }
+            };
+        }
         let mut cache: std::collections::HashMap<StyleId, StyleId> = std::collections::HashMap::new();
-        for r in &ranges {
+        for r in ranges {
             let full_rows = r.is_full_rows();
             let full_cols = r.is_full_cols();
             if full_rows || full_cols {
@@ -229,7 +316,8 @@ pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> 
                         let info = if full_rows && !full_cols { sh.and_then(|s| s.rows.get(&line)) } else { sh.and_then(|s| s.cols.get(&line)) };
                         info.and_then(|i| i.style).unwrap_or_default()
                     };
-                    let new = *cache.entry(cur).or_insert_with(|| cx.wb.styles.derive(cur, &f));
+                    let new = *cache.entry(cur).or_insert_with(|| cx.wb.styles.derive(cur, f));
+                    guard_flags!(cur, new);
                     let sh = cx.sheet_mut(sheet)?;
                     let map = if full_rows && !full_cols { &mut sh.rows } else { &mut sh.cols };
                     map.entry(line).or_default().style = Some(new);
@@ -238,7 +326,8 @@ pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> 
                 let cells: Vec<(CellRef, StyleId)> =
                     cx.wb.sheet(sheet).map(|sh| sh.cells.iter_range(*r).map(|(c, x)| (c, x.style)).collect()).unwrap_or_default();
                 for (c, st) in &cells {
-                    let new = *cache.entry(*st).or_insert_with(|| cx.wb.styles.derive(*st, &f));
+                    let new = *cache.entry(*st).or_insert_with(|| cx.wb.styles.derive(*st, f));
+                    guard_flags!(*st, new);
                     cx.sheet_mut(sheet)?.set_style(*c, new);
                 }
                 // Formatting touched these cells: re-fit their rows (Excel auto-fits).
@@ -253,14 +342,15 @@ pub(crate) fn apply_style(s: &mut Session, p: &Json, f: impl Fn(&mut Style)) -> 
             }
             for c in r.iter() {
                 let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
-                let new = *cache.entry(st).or_insert_with(|| cx.wb.styles.derive(st, &f));
+                let new = *cache.entry(st).or_insert_with(|| cx.wb.styles.derive(st, f));
                 if new != st {
+                    guard_flags!(st, new);
                     cx.sheet_mut(sheet)?.set_style(c, new);
                 }
             }
         }
-        Ok(Json::Null)
-    })
+        Ok(())
+    }
 }
 
 /// The style of the active cell (what toggles read).
@@ -296,7 +386,11 @@ fn underline(s: &mut Session, p: &Json) -> Result<Json> {
 
 fn font_name(s: &mut Session, p: &Json) -> Result<Json> {
     let Some(name) = str_param(p, "name").map(str::to_string) else { return Err(bad("home.fontName", "missing `name`")) };
-    apply_style(s, p, |st| st.font.name = name.clone())
+    apply_style(s, p, |st| {
+        st.font.name = name.clone();
+        st.font.charset = None;
+        st.font.family = None;
+    })
 }
 
 fn font_size(s: &mut Session, p: &Json) -> Result<Json> {
@@ -327,7 +421,7 @@ pub(crate) fn color_param(v: Option<&Json>) -> Option<Color> {
         Json::Object(o) => {
             let theme = o.get("theme")?.as_u64()? as u8;
             let tint = o.get("tint").and_then(Json::as_f64).unwrap_or(0.0);
-            Some(Color::Theme(theme.min(11), (tint.clamp(-1.0, 1.0) * 1000.0) as i16))
+            Some(Color::Theme(theme.min(11), (tint.clamp(-1.0, 1.0) * 1000.0).round() as i16))
         }
         _ => None,
     }
@@ -355,6 +449,7 @@ fn border_style(name: &str) -> BorderStyle {
         "dashDot" => BorderStyle::DashDot,
         "mediumDashDot" => BorderStyle::MediumDashDot,
         "dashDotDot" => BorderStyle::DashDotDot,
+        "mediumDashDotDot" => BorderStyle::MediumDashDotDot,
         "slantDashDot" => BorderStyle::SlantDashDot,
         "none" => BorderStyle::None,
         _ => BorderStyle::Thin,
@@ -488,28 +583,180 @@ fn borders(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
-    let Some(patch) = p.get("style").cloned() else {
+    let edges = p.get("edges").filter(|e| !e.is_null()).map(border_edges).transpose()?;
+    let Some(mut patch) = p.get("style").map(snake_case_keys).or_else(|| edges.is_some().then(|| json!({}))) else {
         // Menu invocation without params: the UI opens the dialog.
         s.ui_requests.push(crate::UiRequest::Dialog("formatCells".into(), json!({})));
         return ok();
     };
+    // A code typed in Format Cells with Japanese colour names is stored in English, as Excel does.
+    if let Some(code) = patch.get("num_fmt").and_then(Json::as_str).map(gridcraft_numfmt::canonical_code) {
+        patch["num_fmt"] = json!(code);
+    }
     // Validate by merging into the active style once.
     let base = serde_json::to_value(active_style(s)?).map_err(|e| EngineError::Other(e.to_string()))?;
     let merged = merge_json(base, &patch);
     let _: Style = serde_json::from_value(merged).map_err(|e| bad("home.formatCells", e.to_string()))?;
-    apply_style(s, p, |st| {
-        if let Ok(cur) = serde_json::to_value(&*st)
-            && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
-        {
-            *st = new;
+    let sheet = target_sheet(s, p)?;
+    let ranges = target_ranges(s, p)?;
+    let guarded = s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.is_some());
+    if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.protection.as_ref().is_some_and(|pr| !pr.format_cells)) {
+        return Err(EngineError::Other("The cell or chart you're trying to change is on a protected sheet.".into()));
+    }
+    let empty = patch.as_object().is_some_and(serde_json::Map::is_empty);
+    edit(s, |cx| {
+        if !empty {
+            style_ranges(cx, sheet, &ranges, guarded, &|st: &mut Style| {
+                if let Ok(cur) = serde_json::to_value(&*st)
+                    && let Ok(new) = serde_json::from_value::<Style>(merge_json(cur, &patch))
+                {
+                    *st = new;
+                }
+            })?;
         }
+        if let Some(edges) = &edges {
+            for r in &ranges {
+                set_edges(cx, sheet, r, edges)?;
+            }
+        }
+        Ok(Json::Null)
     })
 }
 
-/// Deep-merges `patch` into `base` (objects merge, everything else replaces).
+/// The lines Format Cells' Border tab sets on a selection, by the position Excel's preview shows
+/// them: the outline, the lines between cells and the diagonals. `None` leaves a line as it is;
+/// `Some` of an empty line removes it.
+#[derive(Default)]
+struct Edges {
+    top: Option<BorderLine>,
+    bottom: Option<BorderLine>,
+    left: Option<BorderLine>,
+    right: Option<BorderLine>,
+    inside_h: Option<BorderLine>,
+    inside_v: Option<BorderLine>,
+    diag_up: Option<BorderLine>,
+    diag_down: Option<BorderLine>,
+}
+
+/// Reads `edges`: `{top?, bottom?, left?, right?, insideHorizontal?, insideVertical?, diagonalUp?,
+/// diagonalDown?}`, each `"none"`, a style name, or `{style, color?}`.
+fn border_edges(v: &Json) -> Result<Edges> {
+    let Some(m) = v.as_object() else { return Err(bad("home.formatCells", "`edges` must be an object")) };
+    let line = |key: &str| -> Result<Option<BorderLine>> {
+        let Some(v) = m.get(key) else { return Ok(None) };
+        let (style, color) = match v {
+            Json::Null => ("none", None),
+            Json::String(s) => (s.as_str(), None),
+            Json::Object(o) => (o.get("style").and_then(Json::as_str).unwrap_or("thin"), o.get("color")),
+            _ => return Err(bad("home.formatCells", format!("`edges.{key}` must be a style name or {{style, color}}"))),
+        };
+        let style = border_style(style);
+        let color = if style == BorderStyle::None { Color::Auto } else { color_param(color).unwrap_or(Color::Auto) };
+        Ok(Some(BorderLine { style, color }))
+    };
+    for k in m.keys() {
+        if !["top", "bottom", "left", "right", "insideHorizontal", "insideVertical", "diagonalUp", "diagonalDown"].contains(&k.as_str()) {
+            return Err(bad("home.formatCells", format!("unknown edge `{k}`")));
+        }
+    }
+    Ok(Edges {
+        top: line("top")?,
+        bottom: line("bottom")?,
+        left: line("left")?,
+        right: line("right")?,
+        inside_h: line("insideHorizontal")?,
+        inside_v: line("insideVertical")?,
+        diag_up: line("diagonalUp")?,
+        diag_down: line("diagonalDown")?,
+    })
+}
+
+/// Sets `edges` on the cells of `r`, as Excel's Border tab does: each cell gets the outline line
+/// on its sides along the selection's edge and the inside line on its other sides, so the line
+/// between two selected cells is on both of them. A removed outline line is also removed from the
+/// facing side of the cell outside the selection, where a file may have stored it.
+fn set_edges(cx: &mut super::Ctx, sheet: usize, r: &RangeRef, e: &Edges) -> Result<()> {
+    if r.count() > 2_000_000 {
+        return Err(bad("home.formatCells", "selection too large"));
+    }
+    for c in r.iter() {
+        let (top, bottom, left, right) = (c.row == r.start.row, c.row == r.end.row, c.col == r.start.col, c.col == r.end.col);
+        let pick = |outer: bool, out: Option<BorderLine>, inside: Option<BorderLine>| if outer { out } else { inside };
+        let sides =
+            [pick(top, e.top, e.inside_h), pick(bottom, e.bottom, e.inside_h), pick(left, e.left, e.inside_v), pick(right, e.right, e.inside_v)];
+        let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
+        let new = cx.wb.styles.derive(st, |s| {
+            let b = &mut s.borders;
+            for (slot, line) in [&mut b.top, &mut b.bottom, &mut b.left, &mut b.right].into_iter().zip(sides) {
+                if let Some(line) = line {
+                    *slot = line;
+                }
+            }
+            if let Some(line) = e.diag_up {
+                b.diag_up = line;
+            }
+            if let Some(line) = e.diag_down {
+                b.diag_down = line;
+            }
+        });
+        if new != st {
+            cx.sheet_mut(sheet)?.set_style(c, new);
+        }
+        for (outer, line, dr, dc) in [(top, e.top, -1, 0), (bottom, e.bottom, 1, 0), (left, e.left, 0, -1), (right, e.right, 0, 1)] {
+            if !outer || !line.is_some_and(|l| l.is_none()) {
+                continue;
+            }
+            let Some(neighbor) = c.offset(dr, dc) else { continue };
+            let st = cx.wb.sheet(sheet).map(|sh| sh.style_id(neighbor)).unwrap_or_default();
+            let new = cx.wb.styles.derive(st, |s| {
+                let edge = match (dr, dc) {
+                    (-1, _) => &mut s.borders.bottom,
+                    (1, _) => &mut s.borders.top,
+                    (_, -1) => &mut s.borders.right,
+                    _ => &mut s.borders.left,
+                };
+                *edge = BorderLine::default();
+            });
+            if new != st {
+                cx.sheet_mut(sheet)?.set_style(neighbor, new);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The style patch with camelCase keys (`numFmt`, `diagDown`, as documented) renamed to the
+/// style's own snake_case (`num_fmt`, `diag_down`). Keys starting with a capital (`Rgb`) stay.
+fn snake_case_keys(v: &Json) -> Json {
+    match v {
+        Json::Object(m) => Json::Object(
+            m.iter()
+                .map(|(k, v)| {
+                    let key = if k.starts_with(|c: char| c.is_ascii_lowercase()) {
+                        k.chars().fold(String::new(), |mut out, c| {
+                            if c.is_ascii_uppercase() {
+                                out.push('_');
+                            }
+                            out.push(c.to_ascii_lowercase());
+                            out
+                        })
+                    } else {
+                        k.clone()
+                    };
+                    (key, snake_case_keys(v))
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Deep-merges `patch` into `base` (objects merge, everything else replaces). An enum value
+/// (`{"Rgb": …}`, `{"Theme": […]}`: a key starting with a capital) replaces too: merged into
+/// another variant it would hold two and no longer read as a style.
 pub(crate) fn merge_json(mut base: Json, patch: &Json) -> Json {
     match (&mut base, patch) {
-        (Json::Object(b), Json::Object(p)) => {
+        (Json::Object(b), Json::Object(p)) if !p.keys().any(|k| k.starts_with(|c: char| c.is_ascii_uppercase())) => {
             for (k, v) in p {
                 let cur = b.remove(k).unwrap_or(Json::Null);
                 b.insert(k.clone(), merge_json(cur, v));
@@ -553,6 +800,9 @@ fn orientation(s: &mut Session, p: &Json) -> Result<Json> {
         },
         _ => 0,
     };
+    // Home › Orientation's menu items are checked while the active cell has them: choosing the
+    // checked one again (`toggle`) returns the text to horizontal, as in Excel.
+    let angle = if bool_param(p, "toggle") == Some(true) && active_style(s)?.align.rotation == angle { 0 } else { angle };
     apply_style(s, p, |st| st.align.rotation = angle)
 }
 
@@ -561,6 +811,11 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
     let ranges = target_ranges(s, p)?;
     let how =
         if how == "center" && s.doc()?.wb.sheet(sheet).is_some_and(|sh| ranges.iter().all(|r| sh.merges.contains(r))) { "unmerge" } else { how };
+    // Excel greys the merge commands out over a table: a merged header loses its column name
+    // (the file then reads the table's structured references as #REF!).
+    if how != "unmerge" && s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| ranges.iter().any(|r| r.intersects(&t.range)))) {
+        return Err(EngineError::Other("Cells in a table can't be merged.".into()));
+    }
     edit(s, |cx| {
         let mut touched = Vec::new();
         // Areas whose merging changes: a merged cell blocks a dynamic array's spill.
@@ -580,8 +835,7 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                             let others: Vec<CellRef> = sh.cells.iter_range(m).map(|(c, _)| c).filter(|c| *c != m.start).collect();
                             for c in others {
                                 if let Some(mut cell) = sh.cells.get(c).cloned() {
-                                    cell.value = gridcraft_core::Value::Empty;
-                                    cell.formula = None;
+                                    cell.clear_content();
                                     sh.set_cell(c, cell);
                                 }
                                 touched.push((sheet, c));
@@ -598,8 +852,7 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
                         let others: Vec<CellRef> = sh.cells.iter_range(*r).map(|(c, _)| c).filter(|c| *c != r.start).collect();
                         for c in others {
                             if let Some(mut cell) = sh.cells.get(c).cloned() {
-                                cell.value = gridcraft_core::Value::Empty;
-                                cell.formula = None;
+                                cell.clear_content();
                                 sh.set_cell(c, cell);
                             }
                             touched.push((sheet, c));
@@ -616,7 +869,10 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
             let blocked = sh
                 .cells
                 .iter_range(reach)
-                .filter(|(_, x)| x.formula.is_some() && x.value == gridcraft_core::Value::Error(gridcraft_core::CellError::Spill));
+                // A Python cell's result is blocked and unblocked like a formula's.
+                .filter(|(_, x)| {
+                    (x.formula.is_some() || x.py.is_some()) && x.value == gridcraft_core::Value::Error(gridcraft_core::CellError::Spill)
+                });
             touched.extend(blocked.map(|(c, _)| (sheet, c)));
         }
         cx.changed.extend(touched);
@@ -647,17 +903,77 @@ pub fn format_code_for(name: &str) -> &str {
     }
 }
 
+/// [`format_code_for`] as the region's Excel applies it: in Japanese, Currency, Accounting and
+/// Comma Style are in yen with no decimals. Other regions use the en-US codes.
+pub fn format_code_in<'a>(name: &'a str, region: &gridcraft_core::Region) -> &'a str {
+    match name {
+        "Currency" if region.is_japanese() => CURRENCY_JA,
+        "Accounting" if region.is_japanese() => ACCOUNTING_JA,
+        "Comma" if region.is_japanese() => COMMA_JA,
+        _ => format_code_for(name),
+    }
+}
+
+/// The region of the active workbook (en-US with none).
+fn region_of(s: &Session) -> &'static gridcraft_core::Region {
+    s.active().map_or_else(gridcraft_core::region::default_region, |d| d.wb.region)
+}
+
 fn number_format(s: &mut Session, p: &Json) -> Result<Json> {
+    let region = region_of(s);
     let code = str_param(p, "code")
         .map(str::to_string)
-        .or_else(|| str_param(p, "format").map(|f| format_code_for(f).to_string()))
+        .or_else(|| str_param(p, "format").map(|f| format_code_in(f, region).to_string()))
         .ok_or_else(|| bad("home.numberFormat", "missing `format` or `code`"))?;
     set_fmt(s, p, &code)
 }
 
 fn set_fmt(s: &mut Session, p: &Json, code: &str) -> Result<Json> {
-    let nf = NumFmt::new(code);
+    let nf = NumFmt::new(&gridcraft_numfmt::canonical_code(code));
     apply_style(s, p, |st| st.num_fmt = nf.clone())
+}
+
+/// Format Cells › Custom › Delete: the workbook no longer uses the custom format `code`; its
+/// cells, rows and columns return to General, as in Excel. A built-in code can't be deleted.
+fn delete_number_format(s: &mut Session, p: &Json) -> Result<Json> {
+    let code = gridcraft_numfmt::canonical_code(str_param(p, "code").ok_or_else(|| bad("home.deleteNumberFormat", "missing `code`"))?);
+    if gridcraft_xlsx::is_builtin_number_format(&code) {
+        return Err(bad("home.deleteNumberFormat", "a built-in format can't be deleted"));
+    }
+    edit(s, |cx| {
+        let mut n = 0;
+        for sheet in 0..cx.wb.sheets.len() {
+            let general = |cx: &mut super::Ctx, id: StyleId| {
+                if cx.wb.styles.get(id).num_fmt.as_str() == code {
+                    Some(cx.wb.styles.derive(id, |st| st.num_fmt = NumFmt::new("General")))
+                } else {
+                    None
+                }
+            };
+            let cells: Vec<(CellRef, StyleId)> = cx.wb.sheets[sheet].cells.iter().map(|(c, x)| (c, x.style)).collect();
+            for (c, id) in cells {
+                if let Some(new) = general(cx, id) {
+                    cx.sheet_mut(sheet)?.set_style(c, new);
+                    n += 1;
+                }
+            }
+            for rows in [true, false] {
+                let lines: Vec<(u32, StyleId)> = {
+                    let sh = &cx.wb.sheets[sheet];
+                    let map = if rows { &sh.rows } else { &sh.cols };
+                    map.iter().filter_map(|(i, info)| info.style.map(|st| (*i, st))).collect()
+                };
+                for (i, id) in lines {
+                    if let Some(new) = general(cx, id) {
+                        let sh = cx.sheet_mut(sheet)?;
+                        let map = if rows { &mut sh.rows } else { &mut sh.cols };
+                        map.entry(i).or_default().style = Some(new);
+                    }
+                }
+            }
+        }
+        Ok(json!({"cells": n}))
+    })
 }
 
 /// Adds or removes one decimal place in the number format (Increase/Decrease Decimal).
@@ -735,394 +1051,30 @@ fn decimals(s: &mut Session, p: &Json, delta: i32) -> Result<Json> {
     set_fmt(s, p, &new)
 }
 
-/// Built-in cell styles (our own palette).
-pub fn builtin_cell_style(name: &str, theme: &Theme) -> Option<Style> {
-    let _ = theme;
-    let mut s = Style::default();
-    let accent = |i: u8, tint: i16| Color::Theme(i, tint);
-    match name {
-        "Normal" => {}
-        "Good" => {
-            s.fill = Fill::solid(Color::rgb(0xC6, 0xEF, 0xCE));
-            s.font.color = Color::rgb(0x00, 0x61, 0x00);
-        }
-        "Bad" => {
-            s.fill = Fill::solid(Color::rgb(0xFF, 0xC7, 0xCE));
-            s.font.color = Color::rgb(0x9C, 0x00, 0x06);
-        }
-        "Neutral" => {
-            s.fill = Fill::solid(Color::rgb(0xFF, 0xEB, 0x9C));
-            s.font.color = Color::rgb(0x9C, 0x57, 0x00);
-        }
-        "Calculation" => {
-            s.fill = Fill::solid(Color::rgb(0xF2, 0xF2, 0xF2));
-            s.font.color = Color::rgb(0xFA, 0x7D, 0x00);
-            s.font.bold = true;
-            let l = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0x7F, 0x7F, 0x7F) };
-            s.borders = Borders { left: l, right: l, top: l, bottom: l, ..Default::default() };
-        }
-        "Check Cell" => {
-            s.fill = Fill::solid(Color::rgb(0xA5, 0xA5, 0xA5));
-            s.font.color = Color::rgb(0xFF, 0xFF, 0xFF);
-            s.font.bold = true;
-            let l = BorderLine { style: BorderStyle::Double, color: Color::rgb(0x3F, 0x3F, 0x3F) };
-            s.borders = Borders { left: l, right: l, top: l, bottom: l, ..Default::default() };
-        }
-        "Explanatory Text" => {
-            s.font.italic = true;
-            s.font.color = Color::rgb(0x7F, 0x7F, 0x7F);
-        }
-        "Input" => {
-            s.fill = Fill::solid(Color::rgb(0xFF, 0xCC, 0x99));
-            s.font.color = Color::rgb(0x3F, 0x3F, 0x76);
-            let l = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0x7F, 0x7F, 0x7F) };
-            s.borders = Borders { left: l, right: l, top: l, bottom: l, ..Default::default() };
-        }
-        "Linked Cell" => {
-            s.font.color = Color::rgb(0xFA, 0x7D, 0x00);
-            s.borders.bottom = BorderLine { style: BorderStyle::Double, color: Color::rgb(0xFF, 0x80, 0x01) };
-        }
-        "Note" => {
-            s.fill = Fill::solid(Color::rgb(0xFF, 0xFF, 0xCC));
-            let l = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0xB2, 0xB2, 0xB2) };
-            s.borders = Borders { left: l, right: l, top: l, bottom: l, ..Default::default() };
-        }
-        "Output" => {
-            s.fill = Fill::solid(Color::rgb(0xF2, 0xF2, 0xF2));
-            s.font.color = Color::rgb(0x3F, 0x3F, 0x3F);
-            s.font.bold = true;
-            let l = BorderLine { style: BorderStyle::Thin, color: Color::rgb(0x3F, 0x3F, 0x3F) };
-            s.borders = Borders { left: l, right: l, top: l, bottom: l, ..Default::default() };
-        }
-        "Warning Text" => s.font.color = Color::rgb(0xFF, 0x00, 0x00),
-        "Title" => {
-            s.font.size = 18.0;
-            s.font.color = Color::Theme(3, 0);
-            s.font.name = theme.major_font.clone();
-        }
-        "Heading 1" => {
-            s.font.size = 15.0;
-            s.font.bold = true;
-            s.font.color = Color::Theme(3, 0);
-            s.borders.bottom = BorderLine { style: BorderStyle::Thick, color: accent(4, 0) };
-        }
-        "Heading 2" => {
-            s.font.size = 13.0;
-            s.font.bold = true;
-            s.font.color = Color::Theme(3, 0);
-            s.borders.bottom = BorderLine { style: BorderStyle::Thick, color: accent(4, 500) };
-        }
-        "Heading 3" => {
-            s.font.bold = true;
-            s.font.color = Color::Theme(3, 0);
-            s.borders.bottom = BorderLine { style: BorderStyle::Medium, color: accent(4, 400) };
-        }
-        "Heading 4" => {
-            s.font.bold = true;
-            s.font.color = Color::Theme(3, 0);
-        }
-        "Total" => {
-            s.font.bold = true;
-            s.borders.top = BorderLine { style: BorderStyle::Thin, color: accent(4, 0) };
-            s.borders.bottom = BorderLine { style: BorderStyle::Double, color: accent(4, 0) };
-        }
-        "Currency" => s.num_fmt = NumFmt::new(ACCOUNTING),
-        "Comma" => s.num_fmt = NumFmt::new(COMMA),
-        "Percent" => s.num_fmt = NumFmt::new("0%"),
-        "Currency [0]" => s.num_fmt = NumFmt::new("_(\"$\"* #,##0_);_(\"$\"* \\(#,##0\\);_(\"$\"* \"-\"_);_(@_)"),
-        "Comma [0]" => s.num_fmt = NumFmt::new("_(* #,##0_);_(* \\(#,##0\\);_(* \"-\"_);_(@_)"),
-        n => {
-            // AccentN, 20%/40%/60% - AccentN
-            let (pct, rest) = match n.split_once("% - ") {
-                Some((p, r)) => (p.parse::<i16>().ok(), r),
-                None => (None, n),
-            };
-            let i: u8 = rest.strip_prefix("Accent")?.parse().ok()?;
-            if !(1..=6).contains(&i) {
-                return None;
-            }
-            match pct {
-                None => {
-                    s.fill = Fill::solid(accent(3 + i, 0));
-                    s.font.color = Color::Theme(0, 0);
-                }
-                Some(p) => {
-                    s.fill = Fill::solid(accent(3 + i, (1000 - p * 10).clamp(0, 1000)));
-                    s.font.color = if p >= 60 { Color::Theme(0, 0) } else { Color::Theme(1, 0) };
-                }
-            }
-        }
-    }
-    Some(s)
-}
-
-pub const CELL_STYLE_NAMES: &[&str] = &[
-    "Normal",
-    "Bad",
-    "Good",
-    "Neutral",
-    "Calculation",
-    "Check Cell",
-    "Explanatory Text",
-    "Input",
-    "Linked Cell",
-    "Note",
-    "Output",
-    "Warning Text",
-    "Heading 1",
-    "Heading 2",
-    "Heading 3",
-    "Heading 4",
-    "Title",
-    "Total",
-    "20% - Accent1",
-    "20% - Accent2",
-    "20% - Accent3",
-    "20% - Accent4",
-    "20% - Accent5",
-    "20% - Accent6",
-    "40% - Accent1",
-    "40% - Accent2",
-    "40% - Accent3",
-    "40% - Accent4",
-    "40% - Accent5",
-    "40% - Accent6",
-    "60% - Accent1",
-    "60% - Accent2",
-    "60% - Accent3",
-    "60% - Accent4",
-    "60% - Accent5",
-    "60% - Accent6",
-    "Accent1",
-    "Accent2",
-    "Accent3",
-    "Accent4",
-    "Accent5",
-    "Accent6",
-    "Comma",
-    "Comma [0]",
-    "Currency",
-    "Currency [0]",
-    "Percent",
-];
-
-fn cell_style(s: &mut Session, p: &Json) -> Result<Json> {
-    let name = str_param(p, "name").unwrap_or("Normal").to_string();
-    let d = s.doc()?;
-    let style =
-        d.wb.cell_styles
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(&name))
-            .map(|(_, s)| s.clone())
-            .or_else(|| builtin_cell_style(&name, &d.wb.theme));
-    let Some(style) = style else { return Err(bad("home.cellStyle", format!("unknown cell style `{name}`"))) };
-    // Number-format styles only change the number format.
-    let only_fmt = matches!(name.as_str(), "Comma" | "Comma [0]" | "Currency" | "Currency [0]" | "Percent");
-    apply_style(s, p, move |st| {
-        if only_fmt {
-            st.num_fmt = style.num_fmt.clone();
-        } else {
-            let keep_fmt = st.num_fmt.clone();
-            *st = style.clone();
-            if style.num_fmt.as_str() == "General" {
-                st.num_fmt = keep_fmt;
-            }
-        }
-    })
-}
-
-// ---------------------------------------------------------------- sizes
-
-fn line_targets(s: &Session, p: &Json, rows: bool) -> Result<Vec<(u32, u32)>> {
-    let key = if rows { "rows" } else { "cols" };
-    if let Some(t) = str_param(p, key) {
-        // A comma-separated list ("B:B,D:F") targets several areas, like a multi-area selection.
-        return t
-            .split(',')
-            .map(|part| {
-                let r = RangeRef::parse(part).ok_or_else(|| bad(key, format!("not a range: {part}")))?;
-                Ok(if rows { (r.start.row, r.end.row) } else { (r.start.col, r.end.col) })
-            })
-            .collect();
-    }
-    Ok(s.doc()?.selection.ranges.iter().map(|r| if rows { (r.start.row, r.end.row) } else { (r.start.col, r.end.col) }).collect())
-}
-
-fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
-    let h = f64_param(p, "height").ok_or_else(|| bad("home.rowHeight", "missing `height`"))?;
-    if !(0.0..=546.0).contains(&h) {
-        return Err(EngineError::Other("Row height must be between 0 and 409 points.".into()));
-    }
-    let lines = line_targets(s, p, true)?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        let sh = cx.sheet_mut(si)?;
-        for (a, b) in lines {
-            for r in a..=b.min(a.saturating_add(1_048_575)) {
-                let e = sh.rows.entry(r).or_default();
-                e.size = Some(h as f32);
-                e.hidden = h == 0.0;
-                e.custom = true;
-            }
-        }
-        cx.structural = true; // setting a height shows or hides rows: SUBTOTAL(10x) depends on it
-        Ok(Json::Null)
-    })
-}
-
-fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
-    let w = match (f64_param(p, "width"), f64_param(p, "chars")) {
-        (Some(w), _) => w,
-        (None, Some(c)) => chars_to_points(c),
-        _ => return Err(bad("home.columnWidth", "missing `width`")),
-    };
-    if !(0.0..=1800.0).contains(&w) {
-        return Err(EngineError::Other("Column width must be between 0 and 255 characters.".into()));
-    }
-    let lines = line_targets(s, p, false)?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        let sh = cx.sheet_mut(si)?;
-        for (a, b) in lines {
-            for c in a..=b {
-                let e = sh.cols.entry(c).or_default();
-                e.size = Some(w as f32);
-                e.hidden = w == 0.0;
-            }
-        }
-        Ok(Json::Null)
-    })
-}
-
-/// Excel column width in characters (of the default font's digit width, 7 px) → points.
-pub fn chars_to_points(c: f64) -> f64 {
-    if c <= 0.0 {
-        0.0
-    } else if c < 1.0 {
-        (c * 12.0).round()
-    } else {
-        (c * 7.0 + 5.0).round()
-    }
-}
-
 pub use gridcraft_model::points_to_chars;
 
-/// Approximate text width in points for autofit (no font metrics in the engine: average glyph
-/// widths for the default font; the UI refines with real measurement when it autofits).
-pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    let mut w = 0.0;
-    for c in text.chars() {
-        w += match c {
-            'i' | 'l' | 'j' | '\'' | '.' | ',' | ':' | ';' | '!' | '|' => 0.28,
-            'f' | 't' | 'r' | 'I' | ' ' | '(' | ')' | '-' => 0.38,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            c if c.is_ascii_uppercase() => 0.65,
-            c if c.is_ascii_digit() => 0.56,
-            c if c.is_ascii() => 0.52,
-            _ => 1.0,
-        };
-    }
-    w * size * if bold { 1.07 } else { 1.0 } * 96.0 / 72.0
-}
+mod cell_styles;
+mod sizes;
 
-fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
-    let lines = line_targets(s, p, false)?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        let Some(sh) = cx.wb.sheet(si) else { return Ok(Json::Null) };
-        let mut widths = Vec::new();
-        let used = sh.used_range();
-        for (a, b) in lines {
-            for c in a..=b.min(a + 16383) {
-                let Some(u) = used else { continue };
-                let col = RangeRef::new(CellRef::new(u.start.row, c), CellRef::new(u.end.row, c));
-                let mut max: f32 = 0.0;
-                for (cell, _) in sh.cells.iter_range(col) {
-                    if sh.merge_at(cell).is_some_and(|m| !m.is_single()) {
-                        continue;
-                    }
-                    let st = cx.wb.styles.get(sh.style_id(cell));
-                    let text = crate::display::cell_text(&cx.wb, sh, cell);
-                    for line in text.lines() {
-                        max = max.max(
-                            approx_text_width(line, st.font.size, st.font.bold) + 6.0 + st.align.indent as f32 * 9.0 + sh.filter_button_space(cell),
-                        );
-                    }
-                }
-                if max > 0.0 {
-                    widths.push((c, max.clamp(8.0, 1785.0)));
-                }
-            }
-        }
-        let sh = cx.sheet_mut(si)?;
-        for (c, w) in widths {
-            let e = sh.cols.entry(c).or_default();
-            e.size = Some(w.ceil());
-            e.hidden = false;
-        }
-        Ok(Json::Null)
-    })
-}
-
-fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {
-    let lines = line_targets(s, p, true)?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        for (a, b) in lines {
-            let b = b.min(a + 100_000);
-            if let Some(sh) = cx.wb.sheet_mut(si) {
-                for r in a..=b {
-                    if let Some(e) = sh.rows.get_mut(&r) {
-                        e.custom = false;
-                        e.hidden = false;
-                    }
-                }
-            }
-            cx.fit_rows.extend((a..=b).map(|r| (si, r)));
-        }
-        cx.structural = true; // autofit reveals hidden rows: SUBTOTAL(10x) depends on it
-        Ok(Json::Null)
-    })
-}
-
-fn default_width(s: &mut Session, p: &Json) -> Result<Json> {
-    let w = f64_param(p, "width").ok_or_else(|| bad("home.defaultWidth", "missing `width`"))?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        cx.sheet_mut(si)?.default_col_width = w.clamp(0.0, 1800.0) as f32;
-        Ok(Json::Null)
-    })
-}
-
-fn hide(s: &mut Session, p: &Json, rows: bool, on: bool) -> Result<Json> {
-    let lines = line_targets(s, p, rows)?;
-    edit(s, |cx| {
-        let si = cx.sheet_index();
-        let sh = cx.sheet_mut(si)?;
-        for (a, b) in lines {
-            // Unhiding a single selected line also reveals hidden neighbours (Excel needs the
-            // lines on both sides selected; we're forgiving).
-            let (a, b) = if !on && a == b { (a.saturating_sub(1), b + 1) } else { (a, b) };
-            for i in a..=b.min(a.saturating_add(1_048_575)) {
-                let map = if rows { &mut sh.rows } else { &mut sh.cols };
-                if on {
-                    map.entry(i).or_default().hidden = true;
-                } else if let Some(e) = map.get_mut(&i) {
-                    e.hidden = false;
-                    if e.size == Some(0.0) {
-                        e.size = None;
-                    }
-                }
-            }
-        }
-        cx.structural = true; // SUBTOTAL(10x) depends on hidden rows
-        Ok(Json::Null)
-    })
-}
+use cell_styles::cell_style;
+pub use cell_styles::{CELL_STYLE_NAMES, builtin_cell_style};
+pub use sizes::{approx_text_width, chars_to_points};
+use sizes::{autofit_cols, autofit_rows, col_width, default_width, hide, row_height};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_in_a_table_are_not_merged() {
+        let mut s = Session::new();
+        s.execute("file.new", json!({"sample": "sales"})).unwrap();
+        let before = s.doc().unwrap().wb.active().unwrap().merges.clone();
+        for cmd in ["home.mergeAcross", "home.mergeCells", "home.mergeCenter"] {
+            assert!(s.execute(cmd, json!({"range": "D:E"})).is_err(), "{cmd} over the table");
+        }
+        assert_eq!(s.doc().unwrap().wb.active().unwrap().merges, before);
+    }
 
     #[test]
     fn merge_across_keeps_the_first_value_of_each_row() {
@@ -1138,6 +1090,11 @@ mod tests {
     }
 
     #[test]
+    fn the_default_symbol_reproduces_the_accounting_format() {
+        assert_eq!(accounting_format("$"), ACCOUNTING);
+    }
+
+    #[test]
     fn decimal_steps() {
         let v = gridcraft_core::Value::Number(1.5);
         assert_eq!(adjust_decimals("General", &v, 1), "0.00");
@@ -1147,6 +1104,92 @@ mod tests {
         assert_eq!(adjust_decimals("0.0", &v, -1), "0");
         assert_eq!(adjust_decimals("#,##0.00;[Red]-#,##0.00", &v, 1), "#,##0.000;[Red]-#,##0.000");
         assert_eq!(adjust_decimals("0%", &v, 1), "0.0%");
+    }
+
+    #[test]
+    fn format_cells_takes_the_documented_keys() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("cell.set", json!({"cell": "A1", "input": "5"})).unwrap();
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"numFmt": "0.0", "borders": {"diagUp": {"style": "Thin"}}}})).unwrap();
+        let st = &s.execute("cell.get", json!({"cell": "A1"})).unwrap()["style"];
+        assert_eq!(st["num_fmt"], "0.0");
+        assert_eq!(st["borders"]["diag_up"]["style"], "Thin");
+        // The style's own snake_case keys keep working.
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"num_fmt": "0.00"}})).unwrap();
+        assert_eq!(s.execute("cell.get", json!({"cell": "A1"})).unwrap()["style"]["num_fmt"], "0.00");
+    }
+
+    #[test]
+    fn japanese_colour_names_in_a_custom_format_are_stored_in_english() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"numFmt": "#,##0;[赤]-#,##0;[青]0"}})).unwrap();
+        s.execute("home.numberFormat", json!({"range": "A2", "code": "[DBNum1][緑]General"})).unwrap();
+        let mut fmt = |cell: &str| s.execute("cell.get", json!({"cell": cell})).unwrap()["style"]["num_fmt"].clone();
+        assert_eq!(fmt("A1"), "#,##0;[Red]-#,##0;[Blue]0");
+        assert_eq!(fmt("A2"), "[DBNum1][Green]General");
+    }
+
+    #[test]
+    fn arabic_vowel_and_direction_marks_add_no_width() {
+        let plain = approx_text_width("محمد يدرس في المدرسة", 11.0, false);
+        assert_eq!(approx_text_width("مُحَمَّد يَدْرُسُ فِي الْمَدْرَسَةِ", 11.0, false), plain);
+        assert_eq!(approx_text_width("\u{200F}محمد يدرس في المدرسة\u{200C}", 11.0, false), plain);
+        assert_eq!(approx_text_width("ب\u{0897}\u{0898}\u{089F}", 11.0, false), approx_text_width("ب", 11.0, false));
+        assert!(approx_text_width("\u{08E2}", 11.0, false) > 0.0, "the disputed end of ayah is a visible sign");
+    }
+
+    #[test]
+    fn arabic_text_fits_a_column_about_as_wide_as_latin_text_of_the_same_length() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["مُحَمَّد يَدْرُسُ فِي الْمَدْرَسَةِ", "Hello there in school"]]})).unwrap();
+        s.execute("home.autofitColumnWidth", json!({"cols": "A:B"})).unwrap();
+        let doc = s.doc().unwrap();
+        let width = |c: u32| doc.wb.active().and_then(|sh| sh.cols.get(&c)).and_then(|e| e.size).unwrap();
+        let ratio = width(0) / width(1);
+        assert!((0.75..=1.15).contains(&ratio), "Arabic {} vs Latin {}", width(0), width(1));
+    }
+
+    #[test]
+    fn autofit_of_many_separate_columns_fits_only_the_selected_ones() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        let long = "a much longer text than the others";
+        // Columns A, C, E, G, I, K are selected (six runs), the ones between hold long text too.
+        let row: Vec<_> = (0..11).map(|c| if c % 2 == 0 { json!("x") } else { json!(long) }).collect();
+        s.execute("range.setValues", json!({"range": "A1", "values": [row]})).unwrap();
+        s.execute("home.autofitColumnWidth", json!({"cols": "A:A,C:C,E:E,G:G,I:I,K:K"})).unwrap();
+        let doc = s.doc().unwrap();
+        let size = |c: u32| doc.wb.active().and_then(|sh| sh.cols.get(&c)).and_then(|e| e.size);
+        assert!([0, 2, 4, 6, 8, 10].iter().all(|&c| size(c).is_some()));
+        assert!([1, 3, 5, 7, 9].iter().all(|&c| size(c).is_none()));
+    }
+
+    #[test]
+    fn arabic_word_ligatures_are_wider_than_letters() {
+        let em = |t: &str| approx_text_width(t, 72.0, false) / 96.0;
+        assert!(em("\u{FDFD}") > 8.0);
+        assert!(em("\u{FDFA}") > 1.0);
+        let honorifics = ['\u{FD40}', '\u{FD4B}', '\u{FD4C}', '\u{FD4F}', '\u{FDC8}', '\u{FDCF}', '\u{FDFE}', '\u{FDFF}'];
+        for honorific in honorifics.into_iter().chain(['\u{FBC3}', '\u{FBD2}', '\u{FD90}', '\u{FD91}']) {
+            assert!(em(&honorific.to_string()) > 1.0, "U+{:04X}", u32::from(honorific));
+        }
+        assert!(em("ب") < 0.6);
+    }
+
+    #[test]
+    fn arabic_digits_are_as_wide_as_ascii_digits_and_punctuation_as_a_letter() {
+        let width = |t: &str| approx_text_width(t, 11.0, false);
+        assert_eq!(width("١٢٣"), width("123"));
+        assert_eq!(width("۴۵۶"), width("456"));
+        assert_eq!(width("،؟"), width("بب"));
+    }
+
+    #[test]
+    fn cjk_text_keeps_a_full_em_per_character() {
+        assert_eq!(approx_text_width("中文", 12.0, false), 2.0 * 12.0 * 96.0 / 72.0);
     }
 
     #[test]

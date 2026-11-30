@@ -3,9 +3,9 @@
 
 use std::fmt::Write as _;
 
-use gridcraft_core::Value;
+use gridcraft_core::{RangeRef, Value, category_levels};
 use gridcraft_formula::{Expr, SheetSel};
-use gridcraft_model::{Chart, ChartKind, Color, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
+use gridcraft_model::{Chart, ChartKind, Color, DefinedName, LegendPos, LineDash, Series, Trendline, TrendlineKind, Workbook};
 
 use crate::drawing::{dml_color, srgb};
 use crate::xml::{El, esc, num};
@@ -40,7 +40,9 @@ fn group_kind(g: &El) -> Option<ChartKind> {
         "pieChart" | "pie3DChart" | "ofPieChart" => ChartKind::Pie,
         "doughnutChart" => ChartKind::Doughnut,
         "areaChart" | "area3DChart" => {
-            if stacked || pct {
+            if pct {
+                ChartKind::AreaStacked100
+            } else if stacked {
                 ChartKind::AreaStacked
             } else {
                 ChartKind::Area
@@ -61,12 +63,49 @@ fn group_kind(g: &El) -> Option<ChartKind> {
     })
 }
 
+/// Excel's file notation for "this workbook" in front of a workbook-scoped defined name.
+const THIS_BOOK: &str = "[0]!";
+
+/// A chart reference (`<c:f>`) read from a file → model text: drops a leading `=` and the
+/// `[0]!` in front of workbook-scoped names (`[0]!Sales` → `Sales`), which the formula parser
+/// would take for a structured reference. External books (`[1]Sheet1!$A$1`), quoted sheet
+/// names and string literals are kept as they are.
+pub(crate) fn chart_ref_from_file(text: &str) -> String {
+    let t = text.trim();
+    let t = t.strip_prefix('=').unwrap_or(t);
+    let mut out = String::with_capacity(t.len());
+    let mut quote: Option<char> = None;
+    // The last character kept: `[0]!` only counts at the start or after an operator,
+    // never inside a structured reference (`T[[0]]`) or a longer name.
+    let mut prev: Option<char> = None;
+    let mut i = 0;
+    while let Some(c) = t.get(i..).and_then(|r| r.chars().next()) {
+        let rest = t.get(i..).unwrap_or("");
+        if quote.is_none()
+            && rest.starts_with(THIS_BOOK)
+            && prev.is_none_or(|p| !(p.is_alphanumeric() || "_.\\[]'\"!$#".contains(p)))
+            && rest.get(THIS_BOOK.len()..).and_then(|n| n.chars().next()).is_some_and(|n| n.is_alphabetic() || n == '_' || n == '\\')
+        {
+            i += THIS_BOOK.len();
+            continue;
+        }
+        match (c, quote) {
+            ('"' | '\'', None) => quote = Some(c),
+            (q, Some(open)) if q == open => quote = None,
+            _ => {}
+        }
+        out.push(c);
+        prev = Some(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 fn data_ref(e: Option<&El>) -> Option<String> {
     let e = e?;
     for k in ["numRef", "strRef", "multiLvlStrRef"] {
         if let Some(f) = e.child(k).and_then(|r| r.child("f")) {
-            let t = f.text.trim();
-            return Some(t.strip_prefix('=').unwrap_or(t).to_string());
+            return Some(chart_ref_from_file(&f.text));
         }
     }
     // Literal values become an array constant.
@@ -84,14 +123,9 @@ fn data_ref(e: Option<&El>) -> Option<String> {
 }
 
 fn read_series(s: &El) -> Series {
-    let name = s.child("tx").and_then(|tx| {
-        if let Some(f) = tx.path(&["strRef", "f"]) {
-            let t = f.text.trim();
-            Some(t.strip_prefix('=').unwrap_or(t).to_string())
-        } else {
-            tx.child("v").map(|v| v.text.clone())
-        }
-    });
+    let name = s
+        .child("tx")
+        .and_then(|tx| tx.path(&["strRef", "f"]).map(|f| chart_ref_from_file(&f.text)).or_else(|| tx.child("v").map(|v| v.text.clone())));
     let sp = s.child("spPr");
     let color = sp
         .and_then(|p| p.child("solidFill"))
@@ -106,8 +140,10 @@ fn read_series(s: &El) -> Series {
         color,
         secondary: false,
         kind: None,
+        quartiles: Default::default(),
         smooth: bool_val(s, "smooth"),
         trendlines: s.kids("trendline").filter_map(read_trendline).collect(),
+        subtotals: Vec::new(),
     }
 }
 
@@ -151,8 +187,8 @@ fn read_trendline(t: &El) -> Option<Trendline> {
     Some(Trendline {
         kind,
         name: t.child("name").map(|n| n.text.clone()),
-        forward: f64_val(t, "forward").unwrap_or(0.0).max(0.0),
-        backward: f64_val(t, "backward").unwrap_or(0.0).max(0.0),
+        forward: Trendline::clamp_forecast(f64_val(t, "forward").unwrap_or(0.0)),
+        backward: Trendline::clamp_forecast(f64_val(t, "backward").unwrap_or(0.0)),
         intercept: f64_val(t, "intercept"),
         display_equation: bool_val(t, "dispEq"),
         display_r_squared: bool_val(t, "dispRSqr"),
@@ -189,20 +225,47 @@ pub fn read_chart(root: &El) -> Option<Chart> {
     let groups: Vec<(&El, ChartKind)> = plot.children.iter().filter_map(|g| group_kind(g).map(|k| (g, k))).collect();
     let (first, first_kind) = *groups.first()?;
     let first_axes = axis_ids(first);
+    // Excel's secondary axis is the value axis crossing at the maximum: groups plotted on it are
+    // secondary, wherever they sit in the plot area. Without one (or when every group uses it),
+    // a group whose axes differ from the first group's is.
+    let max_axes: Vec<&str> = plot.kids("valAx").filter(|a| a.child_val("crosses") == Some("max")).filter_map(|a| a.child_val("axId")).collect();
+    let on_max = |g: &El| g.kids("axId").filter_map(|a| a.attr("val")).any(|id| max_axes.contains(&id));
+    let by_max = groups.iter().any(|(g, _)| on_max(g)) && groups.iter().any(|(g, _)| !on_max(g));
     let mut series = vec![];
     for (gi, (g, k)) in groups.iter().enumerate() {
         for s in g.kids("ser") {
             let mut ser = read_series(s);
-            if gi > 0 {
+            if groups.len() > 1 {
+                // Every series of a combo chart keeps its own group's kind, the first group's included.
                 ser.kind = Some(*k);
-                ser.secondary = axis_ids(g) != first_axes;
+                ser.secondary = if by_max { on_max(g) } else { gi > 0 && axis_ids(g) != first_axes };
             }
             series.push(ser);
         }
     }
     let kind = if groups.len() > 1 { ChartKind::Combo } else { first_kind };
-    let show_val = |e: &El| e.child("dLbls").is_some_and(|d| bool_val(d, "showVal"));
-    let data_labels = groups.iter().any(|(g, _)| show_val(g) || g.kids("ser").any(show_val));
+    // Data labels are on when a group or a series shows any part; the first such tells the parts.
+    let shown = |d: &El| ["showVal", "showCatName", "showSerName", "showPercent"].iter().any(|k| bool_val(d, k));
+    let labels =
+        groups.iter().flat_map(|(g, _)| g.child("dLbls").into_iter().chain(g.kids("ser").filter_map(|s| s.child("dLbls")))).find(|d| shown(d));
+    let data_labels = labels.is_some();
+    let label_parts = labels
+        .map(|d| gridcraft_model::LabelParts {
+            series_name: bool_val(d, "showSerName"),
+            category_name: bool_val(d, "showCatName"),
+            value: bool_val(d, "showVal"),
+            percentage: bool_val(d, "showPercent"),
+            leader_lines: d.child("showLeaderLines").is_none_or(|_| bool_val(d, "showLeaderLines")),
+            position: d.child_val("dLblPos").and_then(gridcraft_model::LabelPos::from_xml),
+            // Data Callout is the label shape (`c15:spPr`) Excel writes in the extension list.
+            callout: d.path(&["extLst"]).is_some_and(|x| {
+                x.kids("ext")
+                    .filter_map(|e| e.child("spPr"))
+                    .filter_map(|sp| sp.child("prstGeom"))
+                    .any(|g| matches!(g.attr("prst"), Some("wedgeRectCallout" | "wedgeRoundRectCallout" | "wedgeEllipseCallout")))
+            }),
+        })
+        .unwrap_or_default();
     let val_axes: Vec<&El> = plot.kids("valAx").collect();
     let cat_ax = plot.child("catAx").or_else(|| plot.child("dateAx"));
     let scatter = matches!(first_kind, ChartKind::Scatter | ChartKind::ScatterLines | ChartKind::Bubble);
@@ -222,22 +285,87 @@ pub fn read_chart(root: &El) -> Option<Chart> {
             _ => LegendPos::Right,
         },
     };
+    let doughnut = plot.child("doughnutChart");
+    let hole_size = doughnut.and_then(|g| g.child_val("holeSize")).and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(75).clamp(10, 90);
+    let first_slice_angle =
+        plot.child("pieChart").or(doughnut).and_then(|g| g.child_val("firstSliceAng")).and_then(|v| v.trim().parse::<u16>().ok()).unwrap_or(0) % 360;
+    // A `c:title` without text is Excel's automatic title (the series name, or Chart Title). With
+    // no `c:title`, a chart of one series still shows one unless `autoTitleDeleted` is set.
+    let deleted = bool_val(chart, "autoTitleDeleted");
+    let (title, auto_title) = match chart.child("title") {
+        Some(t) if t.child("tx").is_some() => (rich_title(t).or(Some(String::new())), false),
+        Some(_) => (None, true),
+        None if !deleted && series.len() == 1 => (None, true),
+        None => (Some(String::new()), false),
+    };
     Some(Chart {
         id: 0,
         kind,
         anchor: Default::default(),
-        title: chart.child("title").and_then(rich_title),
+        title,
         series,
         legend,
         data_labels,
+        data_table: plot.child("dTable").map(|t| gridcraft_model::ChartDataTable {
+            show_keys: bool_val(t, "showKeys"),
+            horizontal_border: bool_val(t, "showHorzBorder"),
+            vertical_border: bool_val(t, "showVertBorder"),
+            outline: bool_val(t, "showOutline"),
+        }),
         gridlines: val_axes.iter().any(|a| a.child("majorGridlines").is_some()),
         style: root.child_val("style").and_then(|v| v.parse().ok()).unwrap_or(2),
+        hole_size,
+        first_slice_angle,
         x_title: x_ax.and_then(|a| a.child("title")).and_then(rich_title),
         y_title: y_ax.and_then(|a| a.child("title")).and_then(rich_title),
         source: None,
         by_rows: false,
-        pivot: root.path(&["pivotSource", "name"]).map(|n| n.text.trim().to_string()).filter(|n| !n.is_empty()),
+        pivot: root.path(&["pivotSource", "name"]).map(|n| strip_book(n.text.trim()).to_string()).filter(|n| !n.is_empty()),
+        pivot_buttons: read_pivot_options(root),
+        alt_text: Default::default(),
+        label_parts,
+        auto_title,
+        title_overlay: chart.child("title").is_some_and(|t| bool_val(t, "overlay")),
+        chart_style: None,
+        y2_title: plot.kids("valAx").find(|a| a.child_val("crosses") == Some("max")).and_then(|a| a.child("title")).and_then(rich_title),
+        bins: None,
     })
+}
+
+/// Which field buttons a PivotChart draws, from its `c14:pivotOptions` (in the `c:pivotSource`
+/// extension list). A PivotChart without them (Hide All, or a file from before Excel 2010)
+/// draws none.
+fn read_pivot_options(root: &El) -> gridcraft_model::PivotFieldButtons {
+    let Some(o) = root.path(&["pivotSource", "extLst"]).and_then(|l| l.kids("ext").find_map(|e| e.child("pivotOptions"))) else {
+        return gridcraft_model::PivotFieldButtons::NONE;
+    };
+    if !bool_val(o, "dropZonesVisible") {
+        return gridcraft_model::PivotFieldButtons::NONE;
+    }
+    gridcraft_model::PivotFieldButtons {
+        report_filter: bool_val(o, "dropZoneFilter"),
+        legend: bool_val(o, "dropZoneSeries"),
+        axis: bool_val(o, "dropZoneCategories"),
+        value: bool_val(o, "dropZoneData"),
+    }
+}
+
+/// A PivotChart's `c14:pivotOptions` extension: the field buttons it shows, as Excel writes them
+/// inside `c:pivotSource`. Nothing when Hide All is on.
+fn pivot_options_xml(b: gridcraft_model::PivotFieldButtons) -> String {
+    if !b.any() {
+        return String::new();
+    }
+    let mut x = String::from(
+        "<c:extLst><c:ext uri=\"{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}\" xmlns:c14=\"http://schemas.microsoft.com/office/drawing/2007/8/2/chart\"><c14:pivotOptions>",
+    );
+    for (on, tag) in [(b.report_filter, "dropZoneFilter"), (b.axis, "dropZoneCategories"), (b.value, "dropZoneData"), (b.legend, "dropZoneSeries")] {
+        if on {
+            let _ = write!(x, "<c14:{tag} val=\"1\"/>");
+        }
+    }
+    x.push_str("<c14:dropZonesVisible val=\"1\"/></c14:pivotOptions></c:ext></c:extLst>");
+    x
 }
 
 // ---------------------------------------------------------------- writing
@@ -248,7 +376,7 @@ enum G {
     Line { stacked: bool, markers: bool },
     Pie,
     Doughnut,
-    Area { stacked: bool },
+    Area { grouping: &'static str },
     Scatter { lines: bool },
     Bubble,
     Radar,
@@ -267,8 +395,9 @@ fn group_for(k: ChartKind) -> G {
         ChartKind::LineStacked => G::Line { stacked: true, markers: false },
         ChartKind::Pie => G::Pie,
         ChartKind::Doughnut => G::Doughnut,
-        ChartKind::Area => G::Area { stacked: false },
-        ChartKind::AreaStacked => G::Area { stacked: true },
+        ChartKind::Area => G::Area { grouping: "standard" },
+        ChartKind::AreaStacked => G::Area { grouping: "stacked" },
+        ChartKind::AreaStacked100 => G::Area { grouping: "percentStacked" },
         ChartKind::Scatter => G::Scatter { lines: false },
         ChartKind::ScatterLines => G::Scatter { lines: true },
         ChartKind::Bubble => G::Bubble,
@@ -281,8 +410,8 @@ fn group_for(k: ChartKind) -> G {
 
 const MAX_CACHE: u64 = 100_000;
 
-/// Values of a same-workbook reference (`Sheet1!$B$2:$B$9`), row-major.
-pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec<Value>> {
+/// The sheet and range a same-workbook reference (`Sheet1!$B$2:$B$9`) names.
+fn ref_target(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<(usize, RangeRef)> {
     let e = gridcraft_formula::parse(f).ok()?;
     let Expr::Ref(r) = e else { return None };
     let si = match &r.sheet {
@@ -290,11 +419,34 @@ pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec
         SheetSel::Named(n) => wb.sheet_index(n)?,
         SheetSel::Span(..) => return None,
     };
+    Some((si, r.range()))
+}
+
+/// Values of a same-workbook reference (`Sheet1!$B$2:$B$9`), row-major.
+pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec<Value>> {
+    // A PivotChart of a report with an outer row field reads the inner items around the outer
+    // field's subtotal rows as a union (`(Sheet2!$B$5:$B$6,Sheet2!$B$8:$B$9)`); without this its
+    // cache was left out and readers that don't recalculate (slide images) drew an empty chart.
+    if let Some(parts) = union_parts(f) {
+        let mut all = Vec::new();
+        for part in parts {
+            all.extend(ref_values(wb, sheet_idx, part)?);
+            if all.len() as u64 > MAX_CACHE {
+                return None;
+            }
+        }
+        return Some(all);
+    }
+    let (si, mut range) = ref_target(wb, sheet_idx, f)?;
     let sheet = wb.sheet(si)?;
-    let mut range = r.range();
-    // Whole columns/rows: limit to the used range.
+    // Whole columns/rows: cut the far end at the used range. The start stays put, so point indices keep matching the reference.
     if let Some(u) = sheet.used_range() {
-        range = range.intersection(&u)?;
+        if range.is_full_cols() {
+            range.end.row = range.end.row.min(u.end.row.max(range.start.row));
+        }
+        if range.is_full_rows() {
+            range.end.col = range.end.col.min(u.end.col.max(range.start.col));
+        }
     }
     if range.count() > MAX_CACHE {
         return None;
@@ -302,8 +454,65 @@ pub(crate) fn ref_values(wb: &Workbook, sheet_idx: usize, f: &str) -> Option<Vec
     Some(range.iter().map(|c| sheet.value(c)).collect())
 }
 
+/// The areas of a parenthesised union reference (`(A1:A2,A4:A5)`), split at the commas outside
+/// quoted sheet names; `None` for anything else.
+fn union_parts(f: &str) -> Option<Vec<&str>> {
+    let inner = f.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(inner.get(start..i)?.trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner.get(start..)?.trim());
+    (parts.len() > 1 && parts.iter().all(|p| !p.is_empty() && !p.starts_with('('))).then_some(parts)
+}
+
 fn is_ref(f: &str) -> bool {
     matches!(gridcraft_formula::parse(f), Ok(Expr::Ref(_)))
+}
+
+/// A chart reference that is a name: its sheet when qualified (`Sheet1!Sales`), the bare
+/// name, and the definition formulas would find from sheet `si` (none when undefined). `None`
+/// when it isn't a name, or names a sheet the workbook doesn't have.
+fn chart_name<'a>(wb: &'a Workbook, si: usize, f: &str) -> Option<(Option<usize>, String, Option<&'a DefinedName>)> {
+    let Ok(Expr::Name(n)) = gridcraft_formula::parse(f.trim()) else { return None };
+    // The parser has already unquoted the sheet (`'Bob''s'!Name` → `Bob's!Name`, #2012): split
+    // at the last `!` (`'a!b'!Name`) and keep the name as is (`' Sales '` keeps its spaces).
+    match n.rsplit_once('!') {
+        Some((s, bare)) => {
+            let i = wb.sheet_index(s)?;
+            Some((Some(i), bare.to_string(), wb.name(bare, i)))
+        }
+        None => {
+            let def = wb.name(&n, si);
+            Some((None, n, def))
+        }
+    }
+}
+
+/// A chart reference for `<c:f>`. Excel needs a name qualified there: with a bare `Name` it
+/// draws the whole chart blank, with no repair prompt (observed in Excel for Windows,
+/// Microsoft 365). A workbook-scoped name is written `[0]!Name`, as Excel writes it, a
+/// sheet-scoped one `Sheet!Name`; an undefined name gets `[0]!`, as the file it came from had.
+fn chart_ref_to_file(wb: &Workbook, si: usize, f: &str) -> String {
+    let on_sheet = |i: usize, n: &str| wb.sheet(i).map(|sh| format!("{}!{n}", gridcraft_formula::quote_sheet(&sh.name)));
+    match chart_name(wb, si, f) {
+        Some((Some(i), n, _)) => on_sheet(i, &n).unwrap_or_else(|| crate::fmla::text_to_file(f)),
+        Some((None, n, def)) => def.and_then(|d| d.scope).and_then(|i| on_sheet(i, &n)).unwrap_or_else(|| format!("{THIS_BOOK}{n}")),
+        None => crate::fmla::text_to_file(f),
+    }
+}
+
+/// A series name that refers to a defined name (as opposed to literal text that parses as one).
+fn is_defined_name(wb: &Workbook, si: usize, f: &str) -> bool {
+    chart_name(wb, si, f).is_some_and(|(_, _, d)| d.is_some())
 }
 
 fn num_data(tag: &str, f: Option<&str>, wb: &Workbook, si: usize) -> String {
@@ -322,7 +531,7 @@ fn num_data(tag: &str, f: Option<&str>, wb: &Workbook, si: usize) -> String {
         let _ = write!(s, "</c:numLit></c:{tag}>");
         return s;
     }
-    let mut s = format!("<c:{tag}><c:numRef><c:f>{}</c:f>", esc(&crate::fmla::text_to_file(f)));
+    let mut s = format!("<c:{tag}><c:numRef><c:f>{}</c:f>", esc(&chart_ref_to_file(wb, si, f)));
     if let Some(vals) = ref_values(wb, si, f) {
         let _ = write!(s, "<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>", vals.len());
         for (i, v) in vals.iter().enumerate() {
@@ -383,7 +592,7 @@ fn str_data(tag: &str, f: &str, wb: &Workbook, si: usize) -> String {
         let _ = write!(s, "</c:strLit></c:{tag}>");
         return s;
     }
-    let mut s = format!("<c:{tag}><c:strRef><c:f>{}</c:f>", esc(&crate::fmla::text_to_file(f)));
+    let mut s = format!("<c:{tag}><c:strRef><c:f>{}</c:f>", esc(&chart_ref_to_file(wb, si, f)));
     if let Some(vals) = ref_values(wb, si, f) {
         let _ = write!(s, "<c:strCache><c:ptCount val=\"{}\"/>", vals.len());
         for (i, v) in vals.iter().enumerate() {
@@ -397,10 +606,51 @@ fn str_data(tag: &str, f: &str, wb: &Workbook, si: usize) -> String {
     s
 }
 
+/// `<c:cat>` of a series: a string reference, or a multi-level one (`multiLvlStrRef`) when the
+/// category range has more columns than a column of values (or more rows than a row of values:
+/// year beside month). Its cache lists the innermost level first, then each outer level with
+/// only the cells that start a group, as Excel writes it.
+fn cat_data(f: &str, values: &str, wb: &Workbook, si: usize) -> String {
+    multi_level_cat(f.trim(), values, wb, si).unwrap_or_else(|| str_data("cat", f, wb, si))
+}
+
+fn multi_level_cat(f: &str, values: &str, wb: &Workbook, si: usize) -> Option<String> {
+    let (sheet, range) = ref_target(wb, si, f)?;
+    let value_range = ref_target(wb, si, values).map(|(_, r)| r);
+    let levels = category_levels(&range, value_range.as_ref())?;
+    if range.count() > MAX_CACHE {
+        return None;
+    }
+    let sheet = wb.sheet(sheet)?;
+    let (w, h) = (range.width() as usize, range.height() as usize);
+    let text = |row: usize, col: usize| -> String {
+        let v = range.start.offset(row as i64, col as i64).map(|c| sheet.value(c));
+        v.filter(|v| !v.is_empty()).map(|v| v.display()).unwrap_or_default()
+    };
+    // The innermost level (nearest the values), then the outer ones.
+    let (n, lvls): (usize, Vec<Vec<String>>) = if levels.by_columns {
+        (h, (0..=levels.outer as usize).filter_map(|k| (w - 1).checked_sub(k)).map(|c| (0..h).map(|r| text(r, c)).collect()).collect())
+    } else {
+        (w, (0..=levels.outer as usize).filter_map(|k| (h - 1).checked_sub(k)).map(|r| (0..w).map(|c| text(r, c)).collect()).collect())
+    };
+    let mut s = format!("<c:cat><c:multiLvlStrRef><c:f>{}</c:f><c:multiLvlStrCache><c:ptCount val=\"{n}\"/>", esc(&crate::fmla::text_to_file(f)));
+    for lvl in &lvls {
+        s.push_str("<c:lvl>");
+        for (i, v) in lvl.iter().enumerate() {
+            if !v.is_empty() {
+                let _ = write!(s, "<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(v));
+            }
+        }
+        s.push_str("</c:lvl>");
+    }
+    s.push_str("</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>");
+    Some(s)
+}
+
 fn series_xml(s: &Series, idx: usize, g: G, wb: &Workbook, si: usize) -> String {
     let mut x = format!("<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>");
     if let Some(n) = &s.name {
-        if is_ref(n) {
+        if is_ref(n) || is_defined_name(wb, si, n) {
             x.push_str(&str_data("tx", n, wb, si));
         } else {
             let lit = n.trim().strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(n);
@@ -453,7 +703,7 @@ fn series_xml(s: &Series, idx: usize, g: G, wb: &Workbook, si: usize) -> String 
         }
         _ => {
             if let Some(c) = &s.categories {
-                x.push_str(&str_data("cat", c, wb, si));
+                x.push_str(&cat_data(c, &s.values, wb, si));
             }
             x.push_str(&num_data("val", Some(&s.values), wb, si));
             if matches!(g, G::Line { .. }) {
@@ -522,16 +772,40 @@ fn trendline_xml(t: &Trendline, wb: &Workbook) -> String {
     x
 }
 
-fn dlbls(show: bool) -> String {
+/// A chart group's `c:dLbls`: what its data labels show (Format Data Labels ▸ Label Contains),
+/// with leader lines on pie and doughnut charts.
+fn dlbls(ch: &Chart, pie: bool) -> String {
+    let p = &ch.label_parts;
+    let on = |b: bool| u8::from(ch.data_labels && b);
+    let leader = if pie && ch.data_labels { format!("<c:showLeaderLines val=\"{}\"/>", u8::from(p.leader_lines)) } else { String::new() };
+    // Data Callout: a white box with a grey outline (`c:spPr`) whose shape is a rectangular callout
+    // (`c15:spPr`), as Excel writes it.
+    let callout = ch.label_callout();
+    let box_pr = if callout {
+        "<c:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln><a:solidFill><a:schemeClr val=\"tx1\"><a:lumMod val=\"25000\"/><a:lumOff val=\"75000\"/></a:schemeClr></a:solidFill></a:ln></c:spPr>"
+    } else {
+        ""
+    };
+    // The type's default position is left unsaved, as Excel does; one the type doesn't offer would
+    // make Excel repair the file, so `label_position` drops it.
+    let pos = ch.label_position().filter(|_| ch.data_labels).map(|p| format!("<c:dLblPos val=\"{}\"/>", p.xml())).unwrap_or_default();
+    let ext = if callout {
+        "<c:extLst><c:ext uri=\"{CE6537A1-D6FC-4f65-9D91-7224C49458BB}\" xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\"><c15:spPr xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\"><a:prstGeom prst=\"wedgeRectCallout\"><a:avLst/></a:prstGeom><a:noAutofit/></c15:spPr></c:ext></c:extLst>"
+    } else {
+        ""
+    };
     format!(
-        "<c:dLbls><c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>",
-        show as u8
+        "<c:dLbls>{box_pr}{pos}<c:showLegendKey val=\"0\"/><c:showVal val=\"{}\"/><c:showCatName val=\"{}\"/><c:showSerName val=\"{}\"/><c:showPercent val=\"{}\"/><c:showBubbleSize val=\"0\"/>{leader}{ext}</c:dLbls>",
+        on(p.value),
+        on(p.category_name),
+        on(p.series_name),
+        on(p.percentage && pie),
     )
 }
 
 fn group_xml(g: G, series: &[(usize, &Series)], ch: &Chart, axes: (u32, u32), wb: &Workbook, si: usize) -> String {
     let sers: String = series.iter().map(|(i, s)| series_xml(s, *i, g, wb, si)).collect();
-    let dl = dlbls(ch.data_labels);
+    let dl = dlbls(ch, matches!(g, G::Pie | G::Doughnut));
     let ax = format!("<c:axId val=\"{}\"/><c:axId val=\"{}\"/>", axes.0, axes.1);
     match g {
         G::Bar { bar, grouping } => {
@@ -545,14 +819,13 @@ fn group_xml(g: G, series: &[(usize, &Series)], ch: &Chart, axes: (u32, u32), wb
             "<c:lineChart><c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>{sers}{dl}<c:marker val=\"1\"/>{ax}</c:lineChart>",
             if stacked { "stacked" } else { "standard" }
         ),
-        G::Pie => format!("<c:pieChart><c:varyColors val=\"1\"/>{sers}{dl}<c:firstSliceAng val=\"0\"/></c:pieChart>"),
-        G::Doughnut => {
-            format!("<c:doughnutChart><c:varyColors val=\"1\"/>{sers}{dl}<c:firstSliceAng val=\"0\"/><c:holeSize val=\"50\"/></c:doughnutChart>")
-        }
-        G::Area { stacked } => format!(
-            "<c:areaChart><c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>{sers}{dl}{ax}</c:areaChart>",
-            if stacked { "stacked" } else { "standard" }
+        G::Pie => format!("<c:pieChart><c:varyColors val=\"1\"/>{sers}{dl}<c:firstSliceAng val=\"{}\"/></c:pieChart>", ch.first_slice_angle % 360),
+        G::Doughnut => format!(
+            "<c:doughnutChart><c:varyColors val=\"1\"/>{sers}{dl}<c:firstSliceAng val=\"{}\"/><c:holeSize val=\"{}\"/></c:doughnutChart>",
+            ch.first_slice_angle % 360,
+            ch.hole_size.clamp(10, 90)
         ),
+        G::Area { grouping } => format!("<c:areaChart><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>{sers}{dl}{ax}</c:areaChart>"),
         G::Scatter { .. } => format!("<c:scatterChart><c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>{sers}{dl}{ax}</c:scatterChart>"),
         G::Bubble => {
             format!("<c:bubbleChart><c:varyColors val=\"0\"/>{sers}{dl}<c:bubbleScale val=\"100\"/><c:showNegBubbles val=\"0\"/>{ax}</c:bubbleChart>")
@@ -562,12 +835,13 @@ fn group_xml(g: G, series: &[(usize, &Series)], ch: &Chart, axes: (u32, u32), wb
     }
 }
 
-fn title_xml(t: &str) -> String {
+/// A `c:title` with text `t`; `overlay` lays it over the plot (Centered Overlay).
+fn title_xml(t: &str, overlay: bool) -> String {
     let mut s = String::from("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>");
     for line in t.split('\n') {
         let _ = write!(s, "<a:p><a:pPr><a:defRPr/></a:pPr><a:r><a:t>{}</a:t></a:r></a:p>", esc(line));
     }
-    s.push_str("</c:rich></c:tx><c:overlay val=\"0\"/></c:title>");
+    let _ = write!(s, "</c:rich></c:tx><c:overlay val=\"{}\"/></c:title>", u8::from(overlay));
     s
 }
 
@@ -594,7 +868,7 @@ fn axis_xml(a: &Ax<'_>) -> String {
         s.push_str("<c:majorGridlines/>");
     }
     if let Some(t) = a.title {
-        s.push_str(&title_xml(t));
+        s.push_str(&title_xml(t, false));
     }
     let _ = write!(
         s,
@@ -610,23 +884,75 @@ fn axis_xml(a: &Ax<'_>) -> String {
     s
 }
 
+/// A PivotChart link without the workbook in brackets: `[Book.xlsx]Sheet2!PT` → `Sheet2!PT`.
+fn strip_book(link: &str) -> &str {
+    link.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(link, |(_, rest)| rest)
+}
+
+/// A combo chart plot group: on the secondary axis, the group, its `(index, series)`.
+type ComboGroup<'a> = (bool, G, Vec<(usize, &'a Series)>);
+
+/// The plot groups of a combo chart as `(on the secondary axis, group, series)`: one group per
+/// chart type and axis, primary axis first, each axis's groups in Excel's order (area, column,
+/// line). A series without a kind of its own is a column when first and a line otherwise (as
+/// drawn); types a combo can't mix fall back to a column (bar, pie…) or a line (scatter, radar).
+/// With no series left on the primary axis, every series is written there.
+fn combo_groups<'a>(all: &[(usize, &'a Series)]) -> Vec<ComboGroup<'a>> {
+    let any_primary = all.iter().any(|(_, x)| !x.secondary);
+    let mut groups: Vec<ComboGroup<'a>> = Vec::new();
+    for &(i, x) in all {
+        let kind = x.kind.filter(|k| *k != ChartKind::Combo).unwrap_or(if i == 0 { ChartKind::ColumnClustered } else { ChartKind::Line });
+        let g = match group_for(kind) {
+            G::Bar { grouping, .. } => G::Bar { bar: false, grouping },
+            g @ (G::Line { .. } | G::Area { .. }) => g,
+            G::Scatter { .. } | G::Radar => G::Line { stacked: false, markers: false },
+            _ => G::Bar { bar: false, grouping: "clustered" },
+        };
+        let sec = x.secondary && any_primary;
+        match groups.iter_mut().find(|(s, gg, _)| *s == sec && *gg == g) {
+            Some((.., members)) => members.push((i, x)),
+            None => groups.push((sec, g, vec![(i, x)])),
+        }
+    }
+    let rank = |g: &G| match g {
+        G::Area { .. } => 0,
+        G::Bar { .. } => 1,
+        _ => 2,
+    };
+    groups.sort_by_key(|(sec, g, _)| (*sec, rank(g)));
+    groups
+}
+
 /// Chart part XML for a model chart on sheet `si`.
-pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart) -> String {
+pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart, book_name: &str) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:roundedCorners val=\"0\"/>",
     );
     if (1..=48).contains(&ch.style) {
         let _ = write!(s, "<c:style val=\"{}\"/>", ch.style);
     }
-    // A PivotChart names its PivotTable (`Sheet2!PivotTable1`).
+    // A PivotChart names its PivotTable behind the workbook in brackets (`[Book.xlsx]Sheet2!PivotTable1`);
+    // without the brackets Excel shows an ordinary chart.
     if let Some(link) = ch.pivot.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
-        let _ = write!(s, "<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"0\"/></c:pivotSource>", esc(link));
+        let link = strip_book(link);
+        let _ = write!(
+            s,
+            "<c:pivotSource><c:name>[{}]{}</c:name><c:fmtId val=\"0\"/>{}</c:pivotSource>",
+            esc(book_name),
+            esc(link),
+            pivot_options_xml(ch.pivot_buttons)
+        );
     }
     s.push_str("<c:chart>");
     match &ch.title {
         Some(t) if !t.is_empty() => {
-            s.push_str(&title_xml(t));
+            s.push_str(&title_xml(t, ch.title_overlay));
             s.push_str("<c:autoTitleDeleted val=\"0\"/>");
+        }
+        // Excel's automatic title has no text of its own: Excel shows the series name, or Chart
+        // Title in its own language.
+        None if ch.auto_title => {
+            let _ = write!(s, "<c:title><c:overlay val=\"{}\"/></c:title><c:autoTitleDeleted val=\"0\"/>", u8::from(ch.title_overlay));
         }
         _ => s.push_str("<c:autoTitleDeleted val=\"1\"/>"),
     }
@@ -635,26 +961,16 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart) -> String {
     let primary_g;
     let mut secondary: Option<G> = None;
     if ch.kind == ChartKind::Combo {
-        // Series without a kind of their own: the first is a column, the others lines (as drawn).
-        let kind = |i: usize, x: &Series| x.kind.filter(|k| *k != ChartKind::Combo).or((i > 0).then_some(ChartKind::Line));
-        let is_line = |k: Option<ChartKind>| matches!(k.map(group_for), Some(G::Line { .. } | G::Area { .. } | G::Radar | G::Scatter { .. }));
-        let bars: Vec<(usize, &Series)> = all.iter().filter(|(i, x)| !x.secondary && !is_line(kind(*i, x))).copied().collect();
-        let lines: Vec<(usize, &Series)> = all.iter().filter(|(i, x)| !x.secondary && is_line(kind(*i, x))).copied().collect();
-        let sec: Vec<(usize, &Series)> = all.iter().filter(|(_, x)| x.secondary).copied().collect();
-        primary_g = G::Bar { bar: false, grouping: "clustered" };
-        if !bars.is_empty() || (lines.is_empty() && sec.is_empty()) {
-            s.push_str(&group_xml(primary_g, &bars, ch, (1, 2), wb, si));
+        let mut groups = combo_groups(&all);
+        if groups.is_empty() {
+            groups.push((false, G::Bar { bar: false, grouping: "clustered" }, Vec::new()));
         }
-        if !lines.is_empty() {
-            s.push_str(&group_xml(G::Line { stacked: false, markers: false }, &lines, ch, (1, 2), wb, si));
-        }
-        if !sec.is_empty() {
-            let g = match sec.first().and_then(|(_, x)| x.kind).map(group_for) {
-                Some(b @ G::Bar { .. }) => b,
-                _ => G::Line { stacked: false, markers: false },
-            };
-            s.push_str(&group_xml(g, &sec, ch, (3, 4), wb, si));
-            secondary = Some(g);
+        primary_g = groups.iter().find(|(sec, ..)| !sec).map_or(G::Bar { bar: false, grouping: "clustered" }, |(_, g, _)| *g);
+        for (sec, g, members) in &groups {
+            s.push_str(&group_xml(*g, members, ch, if *sec { (3, 4) } else { (1, 2) }, wb, si));
+            if *sec {
+                secondary.get_or_insert(*g);
+            }
         }
     } else {
         primary_g = match group_for(ch.kind) {
@@ -734,8 +1050,21 @@ pub fn write_chart(wb: &Workbook, si: usize, ch: &Chart) -> String {
         }
     }
     if secondary.is_some() {
+        // As Excel writes a secondary axis: its value axis on the right crossing the hidden
+        // secondary category axis at its maximum, then that category axis, deleted.
+        let title = ch.y2_title.as_deref();
+        s.push_str(&axis_xml(&Ax { cat: false, id: 4, cross: 3, pos: "r", delete: false, grid: false, title, crosses_max: true }));
         s.push_str(&axis_xml(&Ax { cat: true, id: 3, cross: 4, pos: "b", delete: true, grid: false, title: None, crosses_max: false }));
-        s.push_str(&axis_xml(&Ax { cat: false, id: 4, cross: 3, pos: "r", delete: false, grid: false, title: None, crosses_max: true }));
+    }
+    if let Some(t) = &ch.data_table {
+        let _ = write!(
+            s,
+            "<c:dTable><c:showHorzBorder val=\"{}\"/><c:showVertBorder val=\"{}\"/><c:showOutline val=\"{}\"/><c:showKeys val=\"{}\"/></c:dTable>",
+            u8::from(t.horizontal_border),
+            u8::from(t.vertical_border),
+            u8::from(t.outline),
+            u8::from(t.show_keys)
+        );
     }
     s.push_str("</c:plotArea>");
     let pos = match ch.legend {

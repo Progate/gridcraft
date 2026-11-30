@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use gridcraft_core::RangeRef;
 use gridcraft_formula::{Expr, SheetSel};
-use gridcraft_model::{Chart, ChartKind, LegendPos, Series, Workbook};
+use gridcraft_model::{Chart, ChartKind, LegendPos, QuartileMethod, Series, Workbook};
 
 use crate::drawing::{dml_color, srgb};
 use crate::xml::{El, esc, esc_attr};
@@ -48,15 +48,13 @@ fn kind_of(layout: &str) -> Option<ChartKind> {
 
 fn formula(dim: &El) -> Option<String> {
     let f = dim.child("f")?;
-    let t = f.text.trim();
-    Some(crate::fmla::from_file(t.strip_prefix('=').unwrap_or(t)))
+    Some(crate::fmla::from_file(&crate::chart::chart_ref_from_file(&f.text)))
 }
 
 fn text(tx: &El) -> Option<String> {
     if let Some(d) = tx.child("txData") {
         if let Some(f) = d.child("f") {
-            let t = f.text.trim();
-            return Some(t.strip_prefix('=').unwrap_or(t).to_string());
+            return Some(crate::chart::chart_ref_from_file(&f.text));
         }
         return d.child("v").map(|v| v.text.clone());
     }
@@ -64,6 +62,20 @@ fn text(tx: &El) -> Option<String> {
     let paras: Vec<String> = rich.kids("p").map(|p| p.kids("r").filter_map(|r| r.child("t")).map(|t| t.text.as_str()).collect()).collect();
     let s = paras.join("\n");
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// Most points a waterfall series keeps as totals; a file can list any number.
+const MAX_SUBTOTALS: usize = 10_000;
+
+/// A waterfall series' totals (`cx:layoutPr/cx:subtotals/cx:idx`), sorted and without repeats.
+fn subtotals(series: &El) -> Vec<u32> {
+    let mut out: Vec<u32> = series
+        .path(&["layoutPr", "subtotals"])
+        .map(|st| st.kids("idx").filter_map(|i| i.attr_u32("val")).take(MAX_SUBTOTALS).collect())
+        .unwrap_or_default();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 pub fn read_chartex(root: &El) -> Option<Chart> {
@@ -87,6 +99,7 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
     let mut kind = None;
     let mut series = vec![];
     let mut data_labels = false;
+    let mut bins = None;
     for s in region.kids("series") {
         let layout = s.attr("layoutId").unwrap_or("");
         // A Pareto line belongs to its histogram.
@@ -95,10 +108,17 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
         }
         let k = kind_of(layout)?;
         kind.get_or_insert(k);
+        if let Some(b) = s.path(&["layoutPr", "binning"]) {
+            bins = bins.or_else(|| read_bins(b));
+        }
         let id = s.child_val("dataId").unwrap_or("");
         let (cat, val) = data.iter().find(|(i, _, _)| i == id).map(|(_, c, v)| (c.clone(), v.clone())).unwrap_or_default();
         data_labels |= s.path(&["dataLabels", "visibility"]).is_some_and(|v| v.flag("value", false));
         series.push(Series {
+            quartiles: match s.path(&["layoutPr", "statistics"]).and_then(|el| el.attr("quartileMethod")) {
+                Some("inclusive") => QuartileMethod::Inclusive,
+                _ => QuartileMethod::Exclusive,
+            },
             name: s.child("tx").and_then(text),
             categories: cat,
             values: val.unwrap_or_default(),
@@ -107,6 +127,7 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
                 .path(&["spPr", "solidFill"])
                 .and_then(dml_color)
                 .filter(|c| *c != gridcraft_model::Color::Theme(4 + (series.len() % 6) as u8, 0)),
+            subtotals: subtotals(s),
             ..Default::default()
         });
     }
@@ -128,14 +149,43 @@ pub fn read_chartex(root: &El) -> Option<Chart> {
         series,
         legend,
         data_labels,
+        data_table: None,
         gridlines: plot.kids("axis").any(|a| a.child("majorGridlines").is_some()),
         style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
         x_title: axis_title("0"),
         y_title: axis_title("1"),
         source: None,
         by_rows: false,
         pivot: None,
+        alt_text: Default::default(),
+        label_parts: Default::default(),
+        // A `cx:title` without text: the automatic title.
+        auto_title: chart.child("title").is_some_and(|t| t.child("tx").is_none()),
+        title_overlay: false,
+        chart_style: None,
+        y2_title: None,
+        bins,
+        pivot_buttons: Default::default(),
     })
+}
+
+/// A histogram's `cx:binning`: bin width or count and the overflow and underflow cut-offs (each
+/// `auto` or absent for none). `None` when everything is automatic.
+fn read_bins(b: &El) -> Option<gridcraft_model::HistogramBins> {
+    let cut = |k: &str| b.attr(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+    let bins = gridcraft_model::HistogramBins {
+        width: b.child("binSize").and_then(|x| x.attr_f64("val")).filter(|v| v.is_finite() && *v > 0.0),
+        count: b
+            .child("binCount")
+            .and_then(|x| x.attr("val"))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(1, gridcraft_model::HistogramBins::MAX_COUNT)),
+        overflow: cut("overflow"),
+        underflow: cut("underflow"),
+    };
+    (bins != gridcraft_model::HistogramBins::default()).then_some(bins)
 }
 
 // ---------------------------------------------------------------- writing
@@ -176,8 +226,15 @@ fn tx_xml(t: &str, wb: &Workbook, si: usize, names: &mut Vec<String>) -> String 
 
 /// The chart style part a chartex part comes with: every element at its plain default.
 pub fn style_xml() -> String {
-    let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cs:chartStyle xmlns:cs=\"http://schemas.microsoft.com/office/drawing/2012/chartStyle\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" id=\"201\">",
+    style_xml_with_id(201)
+}
+
+/// A chart style part (`cs:chartStyle`) naming Chart Styles gallery style `id`, every element at
+/// its plain default: the chart part itself carries how the chart looks, and Excel reads the id
+/// to show which gallery style the chart has.
+pub fn style_xml_with_id(id: u32) -> String {
+    let mut s = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cs:chartStyle xmlns:cs=\"http://schemas.microsoft.com/office/drawing/2012/chartStyle\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" id=\"{id}\">",
     );
     for e in [
         "axisTitle",
@@ -269,6 +326,9 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
     if let Some(t) = ch.title.as_deref().filter(|t| !t.is_empty()) {
         let _ = write!(s, "<cx:title pos=\"t\" align=\"ctr\" overlay=\"0\"><cx:tx><cx:txData><cx:v>{}</cx:v></cx:txData></cx:tx></cx:title>", esc(t));
     }
+    if ch.title.is_none() && ch.auto_title {
+        s.push_str("<cx:title pos=\"t\" align=\"ctr\" overlay=\"0\"/>");
+    }
     s.push_str("<cx:plotArea><cx:plotAreaRegion>");
     let layout = match ch.kind {
         ChartKind::BoxWhisker => "boxWhisker",
@@ -290,8 +350,12 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         let points = || crate::chart::ref_values(wb, si, &ser.values).unwrap_or_default().into_iter().take(10_000).enumerate();
         match ch.kind {
             ChartKind::Waterfall => {
+                // Decreases take the next accent and totals the one after, as the legend shows.
                 for (j, v) in points() {
-                    if v.as_f64().is_some_and(|n| n < 0.0) {
+                    let total = ser.subtotals.contains(&(j as u32));
+                    if total {
+                        let _ = write!(s, "<cx:dataPt idx=\"{j}\">{}</cx:dataPt>", fill_xml(&accent(i + 2), false));
+                    } else if v.as_f64().is_some_and(|n| n < 0.0) {
                         let _ = write!(s, "<cx:dataPt idx=\"{j}\">{}</cx:dataPt>", fill_xml(&accent(i + 1), false));
                     }
                 }
@@ -308,11 +372,44 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         }
         let _ = write!(s, "<cx:dataId val=\"{i}\"/>");
         match ch.kind {
-            ChartKind::Histogram => s.push_str("<cx:layoutPr><cx:binning intervalClosed=\"r\"/></cx:layoutPr>"),
-            ChartKind::BoxWhisker => s.push_str(
-                "<cx:layoutPr><cx:visibility meanLine=\"0\" meanMarker=\"1\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"exclusive\"/></cx:layoutPr>",
-            ),
+            ChartKind::Histogram => {
+                // Excel's Format Axis ▸ Bins: the cut-offs as attributes, then the width or count.
+                let b = ch.bins.unwrap_or_default();
+                s.push_str("<cx:layoutPr><cx:binning intervalClosed=\"r\"");
+                for (k, v) in [("underflow", b.underflow), ("overflow", b.overflow)] {
+                    if let Some(v) = v.filter(|v| v.is_finite()) {
+                        let _ = write!(s, " {k}=\"{}\"", crate::xml::num(v));
+                    }
+                }
+                match (b.width.filter(|w| w.is_finite() && *w > 0.0), b.count) {
+                    (Some(w), _) => {
+                        let _ = write!(s, "><cx:binSize val=\"{}\"/></cx:binning></cx:layoutPr>", crate::xml::num(w));
+                    }
+                    (None, Some(n)) => {
+                        let _ =
+                            write!(s, "><cx:binCount val=\"{}\"/></cx:binning></cx:layoutPr>", n.clamp(1, gridcraft_model::HistogramBins::MAX_COUNT));
+                    }
+                    (None, None) => s.push_str("/></cx:layoutPr>"),
+                }
+            }
+            ChartKind::BoxWhisker => {
+                let method = match ser.quartiles {
+                    QuartileMethod::Exclusive => "exclusive",
+                    QuartileMethod::Inclusive => "inclusive",
+                };
+                let _ = write!(
+                    s,
+                    "<cx:layoutPr><cx:visibility meanLine=\"0\" meanMarker=\"1\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"{method}\"/></cx:layoutPr>"
+                );
+            }
             ChartKind::Treemap => s.push_str("<cx:layoutPr><cx:parentLabelLayout val=\"overlapping\"/></cx:layoutPr>"),
+            ChartKind::Waterfall if !ser.subtotals.is_empty() => {
+                s.push_str("<cx:layoutPr><cx:subtotals>");
+                for j in &ser.subtotals {
+                    let _ = write!(s, "<cx:idx val=\"{j}\"/>");
+                }
+                s.push_str("</cx:subtotals></cx:layoutPr>");
+            }
             _ => {}
         }
         s.push_str("</cx:series>");
@@ -363,4 +460,27 @@ pub fn write_chartex(wb: &Workbook, si: usize, ch: &Chart, names: &mut Vec<Strin
         "</cx:chart><cx:spPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:ln w=\"9525\"><a:solidFill>{GREY}</a:solidFill></a:ln></cx:spPr></cx:chartSpace>"
     );
     s
+}
+
+#[cfg(test)]
+mod quartile_tests {
+    use super::*;
+
+    #[test]
+    fn box_whisker_reads_quartile_method_and_defaults() {
+        for (statistics, expected) in [
+            ("", QuartileMethod::Exclusive),
+            ("<cx:statistics/>", QuartileMethod::Exclusive),
+            (r#"<cx:statistics quartileMethod="unknown"/>"#, QuartileMethod::Exclusive),
+            (r#"<cx:statistics quartileMethod="exclusive"/>"#, QuartileMethod::Exclusive),
+            (r#"<cx:statistics quartileMethod="inclusive"/>"#, QuartileMethod::Inclusive),
+        ] {
+            let xml = format!(
+                r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId="boxWhisker"><cx:layoutPr>{statistics}</cx:layoutPr></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>"#
+            );
+            let root = crate::xml::parse(xml.as_bytes()).unwrap();
+            let chart = read_chartex(&root).unwrap();
+            assert_eq!(chart.series[0].quartiles, expected);
+        }
+    }
 }

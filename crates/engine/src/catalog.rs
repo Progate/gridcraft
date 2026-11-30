@@ -15,6 +15,10 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("file.exportCsv", "File", "Export", "CSV"),
     ("file.exportHtml", "File", "Export", "Web Page"),
     ("file.properties", "File", "Info", "Properties"),
+    ("file.alwaysOpenReadOnly", "File", "Info", "Always Open Read-Only"),
+    ("file.encryptWithPassword", "File", "Info", "Encrypt with Password"),
+    ("file.markAsFinal", "File", "Info", "Mark as Final"),
+    ("file.generalOptions", "File", "Save As", "General Options"),
     ("file.options", "File", "Options", "Options"),
     // Home
     ("edit.paste", "Home", "Clipboard", "Paste"),
@@ -118,7 +122,7 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("insert.picture", "Insert", "Illustrations", "Pictures"),
     ("insert.shape", "Insert", "Illustrations", "Shapes"),
     ("insert.icons", "Insert", "Illustrations", "Icons"),
-    ("insert.smartArt", "Insert", "Illustrations", "SmartArt"),
+    ("insert.smartArt", "Insert", "Illustrations", "Diagram"),
     ("insert.screenshot", "Insert", "Illustrations", "Screenshot"),
     ("insert.recommendedCharts", "Insert", "Charts", "Recommended Charts"),
     ("insert.chart", "Insert", "Charts", "Charts"),
@@ -131,7 +135,7 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("review.newComment", "Insert", "Comments", "Comment"),
     ("insert.textBox", "Insert", "Text", "Text Box"),
     ("pageLayout.headerFooter", "Insert", "Text", "Header & Footer"),
-    ("insert.wordArt", "Insert", "Text", "WordArt"),
+    ("insert.wordArt", "Insert", "Text", "Decorative Text"),
     ("insert.signatureLine", "Insert", "Text", "Signature Line"),
     ("insert.object", "Insert", "Text", "Object"),
     ("insert.equation", "Insert", "Symbols", "Equation"),
@@ -269,10 +273,17 @@ pub const CATALOG: &[(&str, &str, &str, &str)] = &[
     ("view.unhideWindow", "View", "Window", "Unhide"),
     ("view.switchWindows", "View", "Window", "Switch Windows"),
     ("view.macros", "View", "Macros", "Macros"),
+    ("macro.record", "View", "Macros", "Record Macro"),
     // Automate
     ("automate.newScript", "Automate", "Scripting Tools", "New Script"),
     ("automate.allScripts", "Automate", "Scripting Tools", "All Scripts"),
     ("automate.recordActions", "Automate", "Scripting Tools", "Record Actions"),
+    ("automate.trustScripts", "Automate", "Scripting Tools", "Trust Scripts"),
+    // Developer (Insert › Controls in GridCraft)
+    ("insert.button", "Developer", "Controls", "Button (Form Control)"),
+    ("insert.spinButton", "Developer", "Controls", "Spin Button (Form Control)"),
+    ("insert.slider", "Developer", "Controls", "Scroll Bar (Form Control)"),
+    ("control.format", "Developer", "Controls", "Properties"),
     // Table Design
     ("table.rename", "Table Design", "Properties", "Table Name"),
     ("table.resize", "Table Design", "Properties", "Resize Table"),
@@ -332,4 +343,16 @@ pub fn parity() -> (usize, usize) {
     let ids = ids();
     let done = ids.iter().filter(|id| crate::find_command(id).is_some()).count();
     (done, ids.len())
+}
+
+#[cfg(test)]
+mod feature_name_tests {
+    #[test]
+    fn own_feature_labels_keep_command_ids() {
+        for (id, expected) in [("insert.smartArt", "Diagram"), ("insert.wordArt", "Decorative Text")] {
+            let entries: Vec<_> = super::CATALOG.iter().filter(|entry| entry.0 == id).collect();
+            assert_eq!(entries.len(), 1, "{id} appears once");
+            assert_eq!(entries[0].3, expected);
+        }
+    }
 }

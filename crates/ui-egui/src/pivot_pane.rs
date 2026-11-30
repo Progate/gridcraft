@@ -2,7 +2,7 @@
 //! report. Ticking a field adds it (text → Rows, numbers → Values); each area lists its fields
 //! with move/remove menus. Everything runs `pivot.*` commands.
 
-use egui::{Color32, Ui, vec2};
+use egui::{Ui, vec2};
 use serde_json::{Value as Json, json};
 
 use crate::SheetApp;
@@ -17,26 +17,37 @@ pub fn active_pivot(app: &SheetApp) -> Option<String> {
     sh.pivots.iter().find(|p| p.last_range.is_some_and(|r| r.contains(a)) || p.anchor == a).map(|p| p.name.clone())
 }
 
+/// Draws the PivotTable Fields pane: add/remove fields, move them between areas, sort/group/value settings, refresh, calculated field and report layout.
 pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let Some(name) = active_pivot(app) else { return };
+    // PivotTable Analyze › Field List is off.
+    if app.grid.pivot_list_hidden {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let lang = i18n::current(ui.ctx());
-    let info = match app.session.run("pivot.fields", json!({"pivot": name})) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    let Some(key) = app.session.active().map(|d| (d.uid, d.revision, name.clone())) else { return };
+    if app.grid.pivot_fields.as_ref().is_none_or(|(k, _)| *k != key) {
+        let info = match app.session.run("pivot.fields", json!({"pivot": name})) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        app.grid.pivot_fields = Some((key, info));
+    }
+    let Some((_, info)) = app.grid.pivot_fields.clone() else { return };
     egui::Panel::right("pivot_pane").default_size(280.0).resizable(true).frame(egui::Frame::NONE.fill(t.ribbon).inner_margin(10)).show(ui, |ui| {
         ui.label(egui::RichText::new(lang.tr("PivotTable Fields")).font(theme::ui_bold(15.0)));
         ui.label(egui::RichText::new(lang.tr("Choose fields to add to report:")).small().color(t.text_dim));
         ui.add_space(4.0);
         let fields = info["fields"].as_array().cloned().unwrap_or_default();
-        egui::ScrollArea::vertical().max_height(220.0).id_salt("pv_fields").show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).id_salt("pv_fields").show(ui, |ui| {
             for f in &fields {
                 let fname = f["name"].as_str().unwrap_or("").to_string();
                 let areas: Vec<String> =
                     f["areas"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let mut on = !areas.is_empty();
-                let numeric = f["numeric"].as_bool().unwrap_or(false);
+                // Excel puts a ticked number field in Values, and text or dates in Rows.
+                let numeric = f["numeric"].as_bool().unwrap_or(false) && !f["date"].as_bool().unwrap_or(false);
                 let r = ui.checkbox(&mut on, egui::RichText::new(&fname).font(theme::ui_font(13.0)));
                 if r.changed() {
                     let res = if on {
@@ -61,6 +72,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                 .or(info[key].as_array())
                 .map(|a| {
                     a.iter()
+                        // The filters list also holds hidden items of Rows and Columns fields and
+                        // slicers' filters: only report filters are in the Filters area.
+                        .filter(|x| key != "filters" || x["report"].as_bool().unwrap_or(true))
                         .filter_map(|x| x["name"].as_str().or(x["field"].as_str()).or(x["sourceCol"].as_str()).or(x.as_str()).map(str::to_string))
                         .collect()
                 })
@@ -78,20 +92,50 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             }
             v
         };
+        // Dragging a field moves it within its area or to another, at the place it is dropped.
+        let drag_id = egui::Id::unique("pivot_pane_drag");
+        let dragging: Option<(String, String)> = ui.ctx().data(|d| d.get_temp(drag_id));
+        let mut drop_areas: Vec<(&'static str, egui::Rect, Vec<egui::Rect>)> = Vec::new();
         ui.columns(2, |cols| {
             for (i, (key, label)) in [("filters", "Filters"), ("columns", "Columns"), ("rows", "Rows"), ("values", "Values")].iter().enumerate() {
                 let ui = &mut cols[i % 2];
                 ui.label(egui::RichText::new(lang.tr(label)).strong());
-                egui::Frame::NONE.fill(t.window).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
+                let mut rects = Vec::new();
+                let frame = egui::Frame::NONE.fill(t.window).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
                     ui.set_min_size(vec2(ui.available_width(), 60.0));
+                    let plain = area(key);
                     for f in area_with_values(key) {
                         let is_values = f == VALUES_FIELD;
-                        let b = ui.add(
-                            egui::Button::new(egui::RichText::new(format!("{f} ▾")).font(theme::ui_font(12.0)))
-                                .fill(Color32::WHITE)
-                                .min_size(vec2(ui.available_width(), 20.0)),
-                        );
+                        let b = ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(format!("{f} ▾")).font(theme::ui_font(12.0)))
+                                    .fill(t.ribbon)
+                                    .min_size(vec2(ui.available_width(), 20.0)),
+                            )
+                            .interact(egui::Sense::click_and_drag());
+                        rects.push(b.rect);
+                        if b.drag_started() {
+                            ui.ctx().data_mut(|d| d.insert_temp(drag_id, (key.to_string(), f.clone())));
+                        }
+                        let at = plain.iter().position(|x| *x == f);
                         egui::Popup::menu(&b).show(|ui| {
+                            if let Some(i) = at.filter(|_| !is_values) {
+                                let last = plain.len().saturating_sub(1);
+                                for (l, to, on) in [
+                                    ("Move Up", i.saturating_sub(1), i > 0),
+                                    ("Move Down", i + 1, i < last),
+                                    ("Move to Beginning", 0, i > 0),
+                                    ("Move to End", last, i < last),
+                                ] {
+                                    if ui.add_enabled(on, egui::Button::new(lang.tr(l))).clicked() {
+                                        app.run_or_alert(
+                                            "pivot.moveField",
+                                            json!({"pivot": name, "field": f, "from": key, "to": key, "position": to}),
+                                        );
+                                    }
+                                }
+                                ui.separator();
+                            }
                             for (to, l) in [
                                 ("rows", "Move to Row Labels"),
                                 ("columns", "Move to Column Labels"),
@@ -104,6 +148,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                             }
                             if is_values {
                                 return;
+                            }
+                            if *key != "values" {
+                                filter_menu(app, ui, &name, &f, &info);
                             }
                             if *key == "values" {
                                 ui.separator();
@@ -121,6 +168,8 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                                 for (sa, l) in [
                                     ("normal", "Show as No Calculation"),
                                     ("percentOfGrandTotal", "Show as % of Grand Total"),
+                                    ("percentOfColumnTotal", "Show as % of Column Total"),
+                                    ("percentOfRowTotal", "Show as % of Row Total"),
                                     ("runningTotal", "Show as Running Total"),
                                     ("rank", "Show as Rank"),
                                 ] {
@@ -128,12 +177,21 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                                         app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f, "showAs": sa}));
                                     }
                                 }
+                                ui.separator();
+                                // Only the field: the command opens the Value Field Settings dialog on it.
+                                if ui.button(lang.tr("Value Field Settings…")).clicked() {
+                                    app.run_or_alert("pivot.valueSettings", json!({"pivot": name, "field": f}));
+                                }
                             } else {
                                 ui.separator();
                                 for (o, l) in [("asc", "Sort A to Z"), ("desc", "Sort Z to A")] {
                                     if ui.button(lang.tr(l)).clicked() {
                                         app.run_or_alert("pivot.sort", json!({"pivot": name, "field": f, "order": o}));
                                     }
+                                }
+                                // Only the field: the command opens the Grouping dialog on it.
+                                if ui.button(lang.tr("PivotTable|Group…")).clicked() {
+                                    app.run_or_alert("pivot.group", json!({"pivot": name, "field": f}));
                                 }
                                 for (g, l) in [
                                     ("years", "Group by Years"),
@@ -153,8 +211,38 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                         });
                     }
                 });
+                drop_areas.push((key, frame.response.rect, rects));
             }
         });
+        if let Some((from, f)) = dragging {
+            let pointer = ui.ctx().pointer_latest_pos();
+            if let Some(p) = pointer {
+                egui::Area::new(egui::Id::unique("pivot_pane_ghost")).fixed_pos(p + vec2(8.0, 4.0)).order(egui::Order::Tooltip).show(
+                    ui.ctx(),
+                    |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(f.as_str()));
+                    },
+                );
+            }
+            if ui.ctx().input(|i| i.pointer.any_released()) {
+                ui.ctx().data_mut(|d| d.remove::<(String, String)>(drag_id));
+                let target = pointer.and_then(|p| {
+                    drop_areas.iter().find(|(_, r, _)| r.contains(p)).map(|(k, _, rects)| (*k, rects.iter().filter(|r| r.center().y < p.y).count()))
+                });
+                if let Some((to, mut position)) = target {
+                    // The slots counted include the field itself while it is still in place.
+                    if to == from
+                        && drop_areas.iter().find(|(k, _, _)| *k == from).is_some_and(|(_, _, rects)| {
+                            rects.iter().filter(|r| pointer.is_some_and(|p| r.center().y < p.y)).count()
+                                > area(&from).iter().position(|x| *x == f).unwrap_or(usize::MAX)
+                        })
+                    {
+                        position = position.saturating_sub(1);
+                    }
+                    app.run_or_alert("pivot.moveField", json!({"pivot": name, "field": f, "from": from, "to": to, "position": position}));
+                }
+            }
+        }
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button(lang.tr("Refresh")).clicked() {
@@ -163,14 +251,63 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             if ui.button(lang.tr("Calculated Field…")).clicked() {
                 app.run_or_alert("pivot.calculatedField", json!({"pivot": name}));
             }
-            egui::ComboBox::from_id_salt("pv_layout").selected_text(lang.tr("Report Layout")).show_ui(ui, |ui| {
-                for (l, v) in [("Compact", "compact"), ("Outline", "outline"), ("Tabular", "tabular")] {
-                    if ui.button(lang.tr(l)).clicked() {
-                        app.run_or_alert("pivot.layout", json!({"pivot": name, "layout": v}));
+            craft_ui::ComboBox::from_id_salt("pv_layout")
+                .selected_text(lang.tr("Report Layout"))
+                .show_ui(ui, |ui| {
+                    for (l, v) in [("Compact", "compact"), ("Outline Form", "outline"), ("Tabular", "tabular")] {
+                        if ui.button(lang.tr(l)).clicked() {
+                            app.run_or_alert("pivot.layout", json!({"pivot": name, "layout": v}));
+                        }
                     }
-                }
-            });
+                })
+                .response
+                .accessible_name(lang.tr("Report Layout"));
         });
         let _: Option<Json> = None;
+    });
+}
+
+/// A row, column or filter field's item list, as Excel's field dropdown: (Select All) and a
+/// checkbox per item, applied with `pivot.filter` at once.
+pub(crate) fn filter_menu(app: &mut SheetApp, ui: &mut Ui, pivot: &str, field: &str, info: &Json) {
+    let lang = i18n::current(ui.ctx());
+    let items: Vec<String> = info["fields"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(field))))
+        .and_then(|f| f["items"].as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let selected: Option<Vec<String>> = info["pivot"]["filters"]
+        .as_array()
+        .and_then(|fs| fs.iter().find(|f| f["field"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(field))))
+        .and_then(|f| f["selected"].as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+    let shown = |it: &str| selected.as_ref().is_none_or(|s| s.iter().any(|x| x.eq_ignore_ascii_case(it)));
+    ui.separator();
+    ui.menu_button(lang.tr("Filter"), |ui| {
+        let mut all = selected.is_none();
+        if ui.checkbox(&mut all, lang.tr("(Select All)")).changed() && all {
+            app.run_or_alert("pivot.filter", json!({"pivot": pivot, "field": field, "selected": null}));
+        }
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for it in &items {
+                let mut on = shown(it);
+                if ui.checkbox(&mut on, it.as_str()).changed() {
+                    let mut keep: Vec<&String> = items.iter().filter(|x| shown(x) && *x != it).collect();
+                    if on {
+                        keep.push(it);
+                    }
+                    // Every item ticked again is no filter; none ticked is refused, as Excel's OK greys out.
+                    if keep.len() == items.len() {
+                        app.run_or_alert("pivot.filter", json!({"pivot": pivot, "field": field, "selected": null}));
+                    } else if !keep.is_empty() {
+                        app.run_or_alert("pivot.filter", json!({"pivot": pivot, "field": field, "selected": keep}));
+                    }
+                }
+            }
+        });
     });
 }

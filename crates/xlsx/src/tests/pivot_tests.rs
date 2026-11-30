@@ -52,7 +52,7 @@ fn workbook() -> Workbook {
         let r = r as u32 + 1;
         data.cells.set(CellRef::new(r, 0), Cell::value(Value::text(*a)));
         data.cells.set(CellRef::new(r, 1), Cell::value(Value::text(*b)));
-        data.cells.set(CellRef::new(r, 2), Cell { value: Value::number(*d), formula: None, style: date_style });
+        data.cells.set(CellRef::new(r, 2), Cell { value: Value::number(*d), formula: None, style: date_style, py: None });
         data.cells.set(CellRef::new(r, 3), Cell::value(Value::number(*u)));
         data.cells.set(CellRef::new(r, 4), Cell::value(Value::number(*s)));
         data.cells.set(CellRef::new(r, 5), Cell::value(Value::text(*ch)));
@@ -80,7 +80,8 @@ fn workbook() -> Workbook {
     wb.names.push(DefinedName { name: "SalesData".into(), scope: None, formula: "Data!$A$1:$F$9".into(), comment: String::new(), hidden: false });
 
     let mut report = Sheet::new("Report");
-    // Pivot 1: tabular, page filter, custom and built-in value formats, collapsed item.
+    // Pivot 1: tabular, page filter, custom and built-in value formats, collapsed item, Enable
+    // show details off.
     let p1 = PivotTable {
         id: 1,
         name: "Sales by Region".into(),
@@ -104,8 +105,9 @@ fn workbook() -> Workbook {
                 ..PivotValue::default()
             },
         ],
-        filters: vec![PivotFilter { source_col: "Channel".into(), selected: Some(vec!["Online".into()]) }],
+        filters: vec![PivotFilter { source_col: "Channel".into(), selected: Some(vec!["Online".into()]), hidden_only: false }],
         layout: PivotLayout::Tabular,
+        enable_show_details: false,
         grand_totals_rows: false,
         grand_totals_cols: true,
         subtotals: false,
@@ -116,6 +118,10 @@ fn workbook() -> Workbook {
         calculated_fields: vec![],
         values_on_rows: false,
         values_position: None,
+        lang: String::new(),
+        blank_rows: false,
+        repeat_labels: false,
+        show_expand_buttons: true,
     };
     // Pivot 2: table source, date grouping on two levels, show-values-as, multi-select page
     // filter and a hidden-items filter on a column field.
@@ -125,8 +131,14 @@ fn workbook() -> Workbook {
         source: "SalesTbl".into(),
         anchor: at("K4"),
         rows: vec![
-            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Years, sort: PivotSort::None, collapsed_items: vec!["2024".into()] },
-            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, sort: PivotSort::Asc, collapsed_items: vec![] },
+            PivotField {
+                source_col: "Date".into(),
+                date_group: PivotDateGroup::Years,
+                sort: PivotSort::None,
+                collapsed_items: vec!["2024".into()],
+                ..PivotField::default()
+            },
+            PivotField { source_col: "Date".into(), date_group: PivotDateGroup::Months, sort: PivotSort::Asc, ..PivotField::default() },
         ],
         columns: vec![PivotField { sort: PivotSort::Desc, ..field("Product") }],
         values: vec![
@@ -161,10 +173,11 @@ fn workbook() -> Workbook {
             },
         ],
         filters: vec![
-            PivotFilter { source_col: "Region".into(), selected: Some(vec!["East".into(), "North".into()]) },
-            PivotFilter { source_col: "Product".into(), selected: Some(vec!["A".into(), "B".into()]) },
+            PivotFilter { source_col: "Region".into(), selected: Some(vec!["East".into(), "North".into()]), hidden_only: false },
+            PivotFilter { source_col: "Product".into(), selected: Some(vec!["A".into(), "B".into()]), hidden_only: false },
         ],
         layout: PivotLayout::Outline,
+        enable_show_details: true,
         grand_totals_rows: true,
         grand_totals_cols: false,
         subtotals: true,
@@ -175,6 +188,10 @@ fn workbook() -> Workbook {
         calculated_fields: vec![],
         values_on_rows: false,
         values_position: None,
+        lang: String::new(),
+        blank_rows: false,
+        repeat_labels: false,
+        show_expand_buttons: true,
     };
     // Pivot 3: defaults, defined-name source, compact.
     let p3 = PivotTable {
@@ -184,7 +201,7 @@ fn workbook() -> Workbook {
         anchor: at("AB1"),
         rows: vec![field("Product")],
         values: vec![PivotValue { source_col: "Units".into(), func: PivotFunc::Product, name: "Product of Units".into(), ..PivotValue::default() }],
-        filters: vec![PivotFilter { source_col: "Channel".into(), selected: None }],
+        filters: vec![PivotFilter { source_col: "Channel".into(), selected: None, hidden_only: false }],
         last_range: Some(rr("AB1:AC6")),
         ..PivotTable::default()
     };
@@ -233,104 +250,119 @@ fn pivots_round_trip() {
 
 #[test]
 fn pivot_package_structure() {
-    let bytes = write_xlsx(&workbook()).unwrap();
-    let parts = unzip(&bytes);
+    let parts = unzip(&write_xlsx(&workbook()).unwrap());
+    assert_pivot_content_types(&parts);
+    assert_relationship_targets_exist(&parts);
+    let cache_ids = assert_workbook_cache_relationships(&parts);
+    assert_pivot_tables_reference_caches(&parts, &cache_ids);
+    assert_sheet_pivot_relationships(&parts);
+}
+
+fn assert_pivot_content_types(parts: &HashMap<String, Vec<u8>>) {
     let ct = xml::parse(parts.get("[Content_Types].xml").unwrap()).unwrap();
     let overrides: HashMap<String, String> = ct
         .kids("Override")
         .map(|o| (o.attr("PartName").unwrap().trim_start_matches('/').to_string(), o.attr("ContentType").unwrap().to_string()))
         .collect();
     let defaults: HashSet<String> = ct.kids("Default").map(|d| d.attr("Extension").unwrap().to_string()).collect();
-    // Every override names an existing part; every part has a content type.
-    for p in overrides.keys() {
-        assert!(parts.contains_key(p), "override for missing part {p}");
+    for part in overrides.keys() {
+        assert!(parts.contains_key(part), "override for missing part {part}");
     }
-    for p in parts.keys() {
-        if p == "[Content_Types].xml" {
-            continue;
-        }
-        let ext = p.rsplit('.').next().unwrap();
-        assert!(overrides.contains_key(p) || defaults.contains(ext), "no content type for {p}");
+    for part in parts.keys().filter(|p| p.as_str() != "[Content_Types].xml") {
+        let ext = part.rsplit('.').next().unwrap();
+        assert!(overrides.contains_key(part) || defaults.contains(ext), "no content type for {part}");
     }
-    let count = |ct: &str| overrides.values().filter(|v| v.as_str() == ct).count();
+    let count = |content_type: &str| overrides.values().filter(|value| value.as_str() == content_type).count();
     assert_eq!(count(crate::pivot::CT_PIVOT_TABLE), 3);
     assert_eq!(count(crate::pivot::CT_PIVOT_CACHE_DEF), 3);
     assert_eq!(count(crate::pivot::CT_PIVOT_CACHE_REC), 3);
-    // Every relationship target exists.
-    let mut kinds: Vec<String> = vec![];
-    for (name, data) in &parts {
-        if !name.ends_with(".rels") {
-            continue;
-        }
+}
+
+fn assert_relationship_targets_exist(parts: &HashMap<String, Vec<u8>>) {
+    let mut kinds: Vec<String> = Vec::new();
+    for (name, data) in parts.iter().filter(|(name, _)| name.ends_with(".rels")) {
         let dir = name.trim_end_matches(".rels").rsplit_once("/_rels/").map(|(d, _)| d).unwrap_or("");
-        let rels = xml::parse(data).unwrap();
-        for r in rels.kids("Relationship") {
-            if r.attr("TargetMode") == Some("External") {
+        for relation in xml::parse(data).unwrap().kids("Relationship") {
+            if relation.attr("TargetMode") == Some("External") {
                 continue;
             }
-            let target = crate::package::resolve(dir, r.attr("Target").unwrap());
+            let target = crate::package::resolve(dir, relation.attr("Target").unwrap());
             assert!(parts.contains_key(&target), "{name} points at missing {target}");
-            kinds.push(r.attr("Type").unwrap().rsplit('/').next().unwrap().to_string());
+            kinds.push(relation.attr("Type").unwrap().rsplit('/').next().unwrap().to_string());
         }
     }
-    for k in ["pivotTable", "pivotCacheDefinition", "pivotCacheRecords"] {
-        assert!(kinds.iter().any(|x| x == k), "no {k} relationship");
+    for kind in ["pivotTable", "pivotCacheDefinition", "pivotCacheRecords"] {
+        assert!(kinds.iter().any(|found| found == kind), "no {kind} relationship");
     }
-    // The workbook lists the caches by id with relationships of the right type.
-    let wbx = xml::parse(parts.get("xl/workbook.xml").unwrap()).unwrap();
-    let wb_rels = xml::parse(parts.get("xl/_rels/workbook.xml.rels").unwrap()).unwrap();
-    let caches: Vec<&xml::El> = wbx.child("pivotCaches").unwrap().kids("pivotCache").collect();
+}
+
+fn assert_workbook_cache_relationships(parts: &HashMap<String, Vec<u8>>) -> HashSet<String> {
+    let workbook = xml::parse(parts.get("xl/workbook.xml").unwrap()).unwrap();
+    let relationships = xml::parse(parts.get("xl/_rels/workbook.xml.rels").unwrap()).unwrap();
+    let caches: Vec<&xml::El> = workbook.child("pivotCaches").unwrap().kids("pivotCache").collect();
     assert_eq!(caches.len(), 3);
     let mut ids = HashSet::new();
-    for c in &caches {
-        assert!(ids.insert(c.attr("cacheId").unwrap().to_string()));
-        let rid = c.attr("id").unwrap();
-        let rel = wb_rels.kids("Relationship").find(|r| r.attr("Id") == Some(rid)).unwrap();
-        assert!(rel.attr("Type").unwrap().ends_with("/pivotCacheDefinition"));
+    for cache in &caches {
+        assert!(ids.insert(cache.attr("cacheId").unwrap().to_string()));
+        let rid = cache.attr("id").unwrap();
+        let relation = relationships.kids("Relationship").find(|r| r.attr("Id") == Some(rid)).unwrap();
+        assert!(relation.attr("Type").unwrap().ends_with("/pivotCacheDefinition"));
     }
-    // Each table's cacheId is one of the workbook's caches and its field counts agree.
-    for t in 1..=3 {
-        let pt = xml::parse(parts.get(&format!("xl/pivotTables/pivotTable{t}.xml")).unwrap()).unwrap();
-        assert!(ids.contains(pt.attr("cacheId").unwrap()));
-        let trels = xml::parse(parts.get(&format!("xl/pivotTables/_rels/pivotTable{t}.xml.rels")).unwrap()).unwrap();
-        let target = crate::package::resolve("xl/pivotTables", trels.kids("Relationship").next().unwrap().attr("Target").unwrap());
-        let cache = xml::parse(parts.get(&target).unwrap()).unwrap();
-        let nf = cache.child("cacheFields").unwrap().kids("cacheField").count();
-        assert_eq!(pt.child("pivotFields").unwrap().kids("pivotField").count(), nf);
-        assert_eq!(cache.child("cacheFields").unwrap().attr_u32("count"), Some(nf as u32));
-        // Item indices stay inside the shared/group items.
-        for (i, pf) in pt.child("pivotFields").unwrap().kids("pivotField").enumerate() {
-            let cf = cache.child("cacheFields").unwrap().kids("cacheField").nth(i).unwrap();
-            let n = cf
-                .path(&["fieldGroup", "groupItems"])
-                .map(|g| g.children.len())
-                .unwrap_or_else(|| cf.child("sharedItems").map(|s| s.children.len()).unwrap_or(0));
-            if let Some(items) = pf.child("items") {
-                assert_eq!(items.attr_u32("count"), Some(items.children.len() as u32));
-                for it in items.kids("item") {
-                    if let Some(x) = it.attr_u32("x") {
-                        assert!((x as usize) < n, "item x={x} out of {n} in table {t} field {i}");
-                    }
+    ids
+}
+
+fn assert_pivot_tables_reference_caches(parts: &HashMap<String, Vec<u8>>, ids: &HashSet<String>) {
+    for table_number in 1..=3 {
+        let table = xml::parse(parts.get(&format!("xl/pivotTables/pivotTable{table_number}.xml")).unwrap()).unwrap();
+        assert!(ids.contains(table.attr("cacheId").unwrap()));
+        let table_rels = xml::parse(parts.get(&format!("xl/pivotTables/_rels/pivotTable{table_number}.xml.rels")).unwrap()).unwrap();
+        let cache_path = crate::package::resolve("xl/pivotTables", table_rels.kids("Relationship").next().unwrap().attr("Target").unwrap());
+        let cache = xml::parse(parts.get(&cache_path).unwrap()).unwrap();
+        assert_pivot_table_fields_match_cache(&table, &cache);
+        assert_pivot_cache_records_match_fields(parts, &cache, &cache_path);
+    }
+}
+
+fn assert_pivot_table_fields_match_cache(table: &xml::El, cache: &xml::El) {
+    let cache_fields = cache.child("cacheFields").unwrap();
+    let field_count = cache_fields.kids("cacheField").count();
+    assert_eq!(table.child("pivotFields").unwrap().kids("pivotField").count(), field_count);
+    assert_eq!(cache_fields.attr_u32("count"), Some(field_count as u32));
+    for (field_index, pivot_field) in table.child("pivotFields").unwrap().kids("pivotField").enumerate() {
+        let cache_field = cache_fields.kids("cacheField").nth(field_index).unwrap();
+        let item_count = cache_field
+            .path(&["fieldGroup", "groupItems"])
+            .map(|items| items.children.len())
+            .unwrap_or_else(|| cache_field.child("sharedItems").map(|items| items.children.len()).unwrap_or(0));
+        if let Some(items) = pivot_field.child("items") {
+            assert_eq!(items.attr_u32("count"), Some(items.children.len() as u32));
+            for item in items.kids("item") {
+                if let Some(item_index) = item.attr_u32("x") {
+                    assert!((item_index as usize) < item_count, "item x={item_index} out of {item_count} in field {field_index}");
                 }
             }
         }
-        // Records match the database fields.
-        if let Some(rid) = cache.attr("id") {
-            let crels_name = target.replace("pivotCache/", "pivotCache/_rels/") + ".rels";
-            let crels = xml::parse(parts.get(&crels_name).unwrap()).unwrap();
-            let rel = crels.kids("Relationship").find(|r| r.attr("Id") == Some(rid)).unwrap();
-            let rec = xml::parse(parts.get(&crate::package::resolve("xl/pivotCache", rel.attr("Target").unwrap())).unwrap()).unwrap();
-            let db = cache.child("cacheFields").unwrap().kids("cacheField").filter(|f| f.attr("databaseField") != Some("0")).count();
-            assert_eq!(rec.attr_u32("count"), cache.attr_u32("recordCount"));
-            assert_eq!(rec.kids("r").count(), 8);
-            for r in rec.kids("r") {
-                assert_eq!(r.children.len(), db);
-            }
-        }
     }
-    // Sheet 2 (Report) relates to all three tables.
-    let srels = xml::parse(parts.get("xl/worksheets/_rels/sheet2.xml.rels").unwrap()).unwrap();
-    assert_eq!(srels.kids("Relationship").filter(|r| r.attr("Type").unwrap().ends_with("/pivotTable")).count(), 3);
+}
+
+fn assert_pivot_cache_records_match_fields(parts: &HashMap<String, Vec<u8>>, cache: &xml::El, cache_path: &str) {
+    let Some(rid) = cache.attr("id") else { return };
+    let rels_path = cache_path.replace("pivotCache/", "pivotCache/_rels/") + ".rels";
+    let cache_rels = xml::parse(parts.get(&rels_path).unwrap()).unwrap();
+    let relation = cache_rels.kids("Relationship").find(|r| r.attr("Id") == Some(rid)).unwrap();
+    let records_path = crate::package::resolve("xl/pivotCache", relation.attr("Target").unwrap());
+    let records = xml::parse(parts.get(&records_path).unwrap()).unwrap();
+    let database_fields = cache.child("cacheFields").unwrap().kids("cacheField").filter(|f| f.attr("databaseField") != Some("0")).count();
+    assert_eq!(records.attr_u32("count"), cache.attr_u32("recordCount"));
+    assert_eq!(records.kids("r").count(), 8);
+    for record in records.kids("r") {
+        assert_eq!(record.children.len(), database_fields);
+    }
+}
+
+fn assert_sheet_pivot_relationships(parts: &HashMap<String, Vec<u8>>) {
+    let sheet_rels = xml::parse(parts.get("xl/worksheets/_rels/sheet2.xml.rels").unwrap()).unwrap();
+    assert_eq!(sheet_rels.kids("Relationship").filter(|r| r.attr("Type").unwrap().ends_with("/pivotTable")).count(), 3);
 }
 
 #[test]
@@ -491,7 +523,7 @@ fn hostile_pivot_parts_warn_not_panic() {
         r#"<notAPivot/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"/>"#,
         r#"<pivotTableDefinition name="P" cacheId="1"><location ref="nonsense"/></pivotTableDefinition>"#,
-        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="index" numFmtId="99999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="percentOfParent"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
+        r#"<pivotTableDefinition name="" cacheId="9"><location ref="$D$3:$F$9"/><pivotFields count="1"><pivotField axis="axisRow" sortType="descending"><items><item x="99" h="1" sd="0"/><item x="-4"/><item t="default"/></items></pivotField></pivotFields><rowFields><field x="0"/><field x="4294967295"/><field x="-2"/><field x="77"/></rowFields><colFields><field x="1"/></colFields><pageFields><pageField fld="0" item="9999"/><pageField fld="-1"/><pageField fld="55"/></pageFields><dataFields><dataField fld="1" subtotal="bogus" showDataAs="difference" numFmtId="99999"/><dataField fld="12"/><dataField name="E" fld="0"><extLst><ext><dataField pivotShowAs="percentOfParent"/></ext></extLst></dataField></dataFields></pivotTableDefinition>"#,
     ];
     let caches = [
         None,
@@ -521,8 +553,10 @@ fn hostile_pivot_parts_warn_not_panic() {
     assert_eq!(pt.rows[0].sort, PivotSort::Desc);
     assert!(pt.values.iter().any(|v| v.func == PivotFunc::Sum && v.source_col == "V"));
     assert!(report.warnings.iter().any(|w| w.contains("bogus")), "{:?}", report.warnings);
-    assert!(report.warnings.iter().any(|w| w.contains("grouping")), "{:?}", report.warnings);
-    assert!(report.warnings.iter().any(|w| w.contains("index")), "{:?}", report.warnings);
+    // The cache's numeric range grouping of "V" (0 to 10 by 5) is read, not warned about.
+    assert!(report.warnings.iter().all(|w| !w.contains("grouping")), "{:?}", report.warnings);
+    assert_eq!(pt.columns[0].range_group, Some(PivotRangeGroup { start: 0.0, end: 10.0, interval: 5.0, auto_start: true, auto_end: true }));
+    assert!(report.warnings.iter().any(|w| w.contains("difference")), "{:?}", report.warnings);
 }
 
 #[test]
@@ -663,6 +697,24 @@ fn grand_totals_read_in_excel_direction() {
     }
 }
 
+// `enableDrill="0"` is PivotTable Options › Data › Enable show details turned off; without the
+// attribute the option is on.
+#[test]
+fn enable_show_details_reads_and_writes_enable_drill() {
+    let table = |attr: &str| {
+        format!(
+            r#"<pivotTableDefinition name="Drill" cacheId="1" {attr}><location ref="C1:F4"/><pivotFields><pivotField axis="axisRow"><items><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><rowFields><field x="0"/></rowFields><dataFields><dataField name="Sum of V" fld="1"/></dataFields></pivotTableDefinition>"#
+        )
+    };
+    for (attr, on) in [("enableDrill=\"0\"", false), ("enableDrill=\"1\"", true), ("", true)] {
+        let (wb, _) = read_xlsx(&with_pivot(&table(attr), Some(GOOD_CACHE))).unwrap();
+        assert_eq!(wb.sheet(0).unwrap().pivots[0].enable_show_details, on, "{attr}");
+        let parts = unzip(&write_xlsx(&wb).unwrap());
+        let written = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
+        assert_eq!(written.contains(" enableDrill=\"0\""), !on, "{attr}: {written}");
+    }
+}
+
 #[test]
 fn data_on_rows_with_one_value_field_reads_without_warning() {
     let table = r#"<pivotTableDefinition name="OneValue" cacheId="1" dataOnRows="1"><location ref="C1:D4"/><pivotFields><pivotField axis="axisRow"><items><item x="0"/><item x="1"/><item t="default"/></items></pivotField><pivotField dataField="1"/></pivotFields><rowFields><field x="0"/></rowFields><dataFields><dataField name="Total" fld="1"/></dataFields></pivotTableDefinition>"#;
@@ -673,4 +725,275 @@ fn data_on_rows_with_one_value_field_reads_without_warning() {
     assert_eq!(pt.values_position, None);
     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
     assert!(back.sheet(0).unwrap().pivots[0].values_on_rows);
+}
+
+/// A one-sheet-of-data workbook with a pivot on "Report": `columns` are the source columns
+/// (header, values), `pt` the pivot built on `Data!A1:<last>`.
+fn small_pivot(columns: &[(&str, Vec<Value>)], pt: impl FnOnce(&mut PivotTable)) -> HashMap<String, String> {
+    let wb = small_pivot_workbook(columns, pt);
+    unzip(&write_xlsx(&wb).unwrap()).into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
+}
+
+fn small_pivot_workbook(columns: &[(&str, Vec<Value>)], pt: impl FnOnce(&mut PivotTable)) -> Workbook {
+    let mut wb = Workbook::new();
+    let data = wb.sheet_mut(0).unwrap();
+    data.name = "Data".into();
+    let mut rows = 0;
+    for (c, (h, vals)) in columns.iter().enumerate() {
+        data.cells.set(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+        for (r, v) in vals.iter().enumerate() {
+            if *v != Value::Empty {
+                data.cells.set(CellRef::new(r as u32 + 1, c as u32), Cell::value(v.clone()));
+            }
+        }
+        rows = rows.max(vals.len());
+    }
+    let last = format!("{}{}", gridcraft_core::col_to_letters(columns.len() as u32 - 1), rows + 1);
+    let mut table = PivotTable { id: 1, name: "PT".into(), source: format!("Data!$A$1:{last}"), anchor: at("A3"), ..PivotTable::default() };
+    pt(&mut table);
+    let mut report = Sheet::new("Report");
+    report.pivots = vec![table];
+    wb.sheets.push(Arc::new(report));
+    wb
+}
+
+/// #1447: two value fields and no column field: Excel 365 adds a `Values` row unless told not to.
+#[test]
+fn two_value_fields_without_columns_hide_the_values_row() {
+    let cols = [
+        ("Region", vec![Value::text("East"), Value::text("West"), Value::text("East")]),
+        ("Sales", vec![Value::number(10.0), Value::number(20.0), Value::number(5.0)]),
+        ("Qty", vec![Value::number(1.0), Value::number(2.0), Value::number(3.0)]),
+    ];
+    let value = |c: &str| PivotValue { source_col: c.into(), name: format!("Sum of {c}"), ..PivotValue::default() };
+    let two = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.values = vec![value("Sales"), value("Qty")];
+    });
+    let t = &two["xl/pivotTables/pivotTable1.xml"];
+    assert!(t.contains("firstHeaderRow=\"0\" firstDataRow=\"1\""), "{t}");
+    assert!(t.contains("<x14:pivotTableDefinition hideValuesRow=\"1\"/>"), "{t}");
+    let one = small_pivot(&cols, |p| {
+        p.rows = vec![field("Region")];
+        p.values = vec![value("Sales")];
+    });
+    let t = &one["xl/pivotTables/pivotTable1.xml"];
+    assert!(t.contains("firstHeaderRow=\"1\""), "{t}");
+    assert!(!t.contains("hideValuesRow"), "{t}");
+}
+
+/// Every Show Values As calculation is written as Excel writes it (`showDataAs`, or the Excel 2010
+/// `x14:dataField` extension) and read back.
+#[test]
+fn every_show_values_as_round_trips() {
+    let cases = [
+        (PivotShowAs::Normal, None, None),
+        (PivotShowAs::PercentOfGrandTotal, Some("percentOfTotal"), None),
+        (PivotShowAs::PercentOfColumnTotal, Some("percentOfCol"), None),
+        (PivotShowAs::PercentOfRowTotal, Some("percentOfRow"), None),
+        (PivotShowAs::RunningTotal, Some("runTotal"), None),
+        (PivotShowAs::Index, Some("index"), None),
+        (PivotShowAs::Rank, None, Some("rankDescending")),
+        (PivotShowAs::RankAscending, None, Some("rankAscending")),
+        (PivotShowAs::PercentOfParentRowTotal, None, Some("percentOfParentRow")),
+        (PivotShowAs::PercentOfParentColumnTotal, None, Some("percentOfParentCol")),
+        (PivotShowAs::PercentOfRunningTotal, None, Some("percentOfRunningTotal")),
+    ];
+    for (show_as, data_as, x14) in cases {
+        let cols = [
+            ("Region", vec![Value::text("East"), Value::text("West"), Value::text("East")]),
+            ("Product", vec![Value::text("A"), Value::text("B"), Value::text("B")]),
+            ("Sales", vec![Value::number(10.0), Value::number(20.0), Value::number(5.0)]),
+        ];
+        let value = PivotValue {
+            source_col: "Sales".into(),
+            func: PivotFunc::Sum,
+            name: "Sum of Sales".into(),
+            show_as,
+            number_format: Some("0.00%".into()),
+        };
+        let parts = small_pivot(&cols, |pt| {
+            pt.rows = vec![field("Region")];
+            pt.columns = vec![field("Product")];
+            pt.values = vec![value.clone()];
+        });
+        let table = &parts["xl/pivotTables/pivotTable1.xml"];
+        let data_field = table.split("<dataField ").nth(1).unwrap();
+        let data_field = &data_field[..data_field.find("</dataFields>").unwrap()];
+        assert!(data_field.starts_with("name=\"Sum of Sales\" fld=\"2\""), "{data_field}");
+        assert!(data_field.contains("numFmtId=\"10\""), "{data_field}");
+        match data_as {
+            Some(a) => assert!(data_field.contains(&format!("showDataAs=\"{a}\"")), "{show_as:?}: {data_field}"),
+            None => assert!(!data_field.contains("showDataAs"), "{show_as:?}: {data_field}"),
+        }
+        match x14 {
+            Some(a) => assert!(data_field.contains(&format!("<x14:dataField pivotShowAs=\"{a}\"/>")), "{show_as:?}: {data_field}"),
+            None => assert!(!data_field.contains("x14:dataField"), "{show_as:?}: {data_field}"),
+        }
+        let mut wb = Workbook::new();
+        let data = wb.sheet_mut(0).unwrap();
+        data.name = "Data".into();
+        for (c, (h, vals)) in cols.iter().enumerate() {
+            data.cells.set(CellRef::new(0, c as u32), Cell::value(Value::text(*h)));
+            for (r, v) in vals.iter().enumerate() {
+                data.cells.set(CellRef::new(r as u32 + 1, c as u32), Cell::value(v.clone()));
+            }
+        }
+        let mut report = Sheet::new("Report");
+        report.pivots = vec![PivotTable {
+            id: 1,
+            name: "PT".into(),
+            source: "Data!$A$1:$C$4".into(),
+            anchor: at("A3"),
+            rows: vec![field("Region")],
+            columns: vec![field("Product")],
+            values: vec![value],
+            ..PivotTable::default()
+        }];
+        wb.sheets.push(Arc::new(report));
+        let (back, report) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+        assert!(report.warnings.iter().all(|w| !w.contains("show-values-as")), "{:?}", report.warnings);
+        let v = &back.sheet(1).unwrap().pivots[0].values[0];
+        assert_eq!((v.show_as, v.number_format.as_deref()), (show_as, Some("0.00%")));
+    }
+}
+
+/// Numeric range grouping (Group ▸ Starting at / Ending at / By) is written as Excel writes it: a
+/// `fieldGroup` on the base cache field with a numeric `rangePr` and the `<start`, ranges, `>end`
+/// group items the table's items refer to, and read back.
+#[test]
+fn numeric_range_grouping_round_trips() {
+    let scores = [3.0, 18.0, 25.0, 42.0, 98.0, 57.0];
+    let cols = [
+        ("Name", scores.iter().enumerate().map(|(i, _)| Value::text(format!("P{i}"))).collect()),
+        ("Score", scores.iter().map(|n| Value::number(*n)).collect::<Vec<_>>()),
+    ];
+    let wb = small_pivot_workbook(&cols, |p| {
+        p.rows = vec![PivotField {
+            range_group: Some(PivotRangeGroup { start: 0.0, end: 100.0, interval: 10.0, auto_start: false, auto_end: false }),
+            ..field("Score")
+        }];
+        p.values = vec![PivotValue { source_col: "Score".into(), func: PivotFunc::Count, name: "Count of Score".into(), ..PivotValue::default() }];
+    });
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts: HashMap<String, String> = unzip(&bytes).into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect();
+    let cache = &parts["xl/pivotCache/pivotCacheDefinition1.xml"];
+    let mut items = String::from("<s v=\"&lt;0\"/>");
+    for a in (0..=100).step_by(10) {
+        items.push_str(&format!("<s v=\"{a}-{}\"/>", a + 9));
+    }
+    items.push_str("<s v=\"&gt;100\"/>");
+    let group = format!(
+        "<fieldGroup base=\"1\"><rangePr autoStart=\"0\" autoEnd=\"0\" startNum=\"0\" endNum=\"100\" groupInterval=\"10\"/><groupItems count=\"13\">{items}</groupItems></fieldGroup>"
+    );
+    assert!(cache.contains(&group), "{cache}");
+    assert!(
+        cache.contains("<cacheField name=\"Score\" numFmtId=\"0\"><sharedItems containsSemiMixedTypes=\"0\" containsString=\"0\" containsNumber=\"1\" containsInteger=\"1\" minValue=\"3\" maxValue=\"98\"/>"),
+        "{cache}"
+    );
+    let records = &parts["xl/pivotCache/pivotCacheRecords1.xml"];
+    assert!(records.contains("<n v=\"3\"/>"), "{records}");
+    let table = &parts["xl/pivotTables/pivotTable1.xml"];
+    assert!(
+        table.contains("<pivotField axis=\"axisRow\" dataField=\"1\" showAll=\"0\" sortType=\"ascending\"><items count=\"14\"><item x=\"0\"/>"),
+        "{table}"
+    );
+    assert!(!table.contains("numFmtId=\"14\""), "{table}");
+
+    let (back, report) = read_xlsx(&bytes).unwrap();
+    assert!(report.warnings.iter().all(|w| !w.contains("grouping")), "{:?}", report.warnings);
+    let f = &back.sheet(1).unwrap().pivots[0].rows[0];
+    assert_eq!(f.source_col, "Score");
+    assert_eq!(f.range_group, Some(PivotRangeGroup { start: 0.0, end: 100.0, interval: 10.0, auto_start: false, auto_end: false }));
+
+    // Automatic bounds leave `autoStart`/`autoEnd` at their defaults and follow the data.
+    let auto = small_pivot(&cols, |p| {
+        p.rows = vec![PivotField { range_group: Some(PivotRangeGroup { interval: 20.0, ..PivotRangeGroup::default() }), ..field("Score") }];
+    });
+    let cache = &auto["xl/pivotCache/pivotCacheDefinition1.xml"];
+    assert!(
+        cache.contains("<rangePr startNum=\"3\" endNum=\"98\" groupInterval=\"20\"/><groupItems count=\"7\"><s v=\"&lt;3\"/><s v=\"3-22\"/>"),
+        "{cache}"
+    );
+}
+
+/// Date, Sales: the first of each month of the April 2025 – March 2026 fiscal year.
+fn fiscal_workbook(rows: Vec<PivotField>, lang: &str) -> Workbook {
+    let mut wb = Workbook::new();
+    let s = wb.sheet_mut(0).unwrap();
+    s.cells.set(at("A1"), Cell::value(Value::text("日付")));
+    s.cells.set(at("B1"), Cell::value(Value::text("売上")));
+    for (k, (y, m)) in (4..=12).map(|m| (2025, m)).chain((1..=3).map(|m| (2026, m))).enumerate() {
+        s.cells.set(CellRef::new(k as u32 + 1, 0), Cell::value(Value::number(date(y, m, 1))));
+        s.cells.set(CellRef::new(k as u32 + 1, 1), Cell::value(Value::number(10.0)));
+    }
+    s.pivots.push(PivotTable {
+        id: 1,
+        source: "Sheet1!$A$1:$B$13".into(),
+        anchor: at("D3"),
+        rows,
+        values: vec![PivotValue { source_col: "売上".into(), name: "合計 / 売上".into(), ..PivotValue::default() }],
+        last_range: Some(rr("D3:E25")),
+        lang: lang.into(),
+        ..PivotTable::default()
+    });
+    wb
+}
+
+fn level(by: PivotDateGroup) -> PivotField {
+    PivotField { source_col: "日付".into(), date_group: by, ..PivotField::default() }
+}
+
+// Years + Quarters + Months as Japanese Excel saves them: the date field grouped by months, with
+// `par` pointing at the next coarser level, and 四半期 / 年 as fields of their own (`databaseField="0"`).
+#[test]
+fn date_levels_write_and_read_like_japanese_excel() {
+    let wb = fiscal_workbook(vec![level(PivotDateGroup::Years), level(PivotDateGroup::Quarters), level(PivotDateGroup::Months)], "ja");
+    let bytes = write_xlsx(&wb).unwrap();
+    let parts = unzip(&bytes);
+    let c = String::from_utf8(parts.get("xl/pivotCache/pivotCacheDefinition1.xml").unwrap().clone()).unwrap();
+    let months: String = (1..=12).map(|m| format!("<s v=\"{m}月\"/>")).collect();
+    assert!(
+        c.contains(&format!(
+            "<fieldGroup par=\"2\" base=\"0\"><rangePr groupBy=\"months\" startDate=\"2025-04-01T00:00:00\" endDate=\"2026-03-02T00:00:00\"/><groupItems count=\"14\"><s v=\"&lt;2025/4/1\"/>{months}<s v=\"&gt;2026/3/2\"/></groupItems></fieldGroup>"
+        )),
+        "{c}"
+    );
+    assert!(
+        c.contains("<cacheField name=\"四半期\" numFmtId=\"0\" databaseField=\"0\"><fieldGroup par=\"3\" base=\"0\"><rangePr groupBy=\"quarters\""),
+        "{c}"
+    );
+    assert!(c.contains("<s v=\"第1四半期\"/><s v=\"第2四半期\"/><s v=\"第3四半期\"/><s v=\"第4四半期\"/>"), "{c}");
+    assert!(c.contains("<cacheField name=\"年\" numFmtId=\"0\" databaseField=\"0\"><fieldGroup base=\"0\"><rangePr groupBy=\"years\""), "{c}");
+    assert!(
+        c.contains("<groupItems count=\"4\"><s v=\"&lt;2025/4/1\"/><s v=\"2025年\"/><s v=\"2026年\"/><s v=\"&gt;2026/3/2\"/></groupItems>"),
+        "{c}"
+    );
+    let t = String::from_utf8(parts.get("xl/pivotTables/pivotTable1.xml").unwrap().clone()).unwrap();
+    assert!(t.contains("<rowFields count=\"3\"><field x=\"3\"/><field x=\"2\"/><field x=\"0\"/></rowFields>"), "{t}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    let p = &back.sheet(0).unwrap().pivots[0];
+    assert_eq!(p.lang, "ja");
+    let levels: Vec<_> = p.rows.iter().map(|f| (f.source_col.as_str(), f.date_group)).collect();
+    assert_eq!(levels, [("日付", PivotDateGroup::Years), ("日付", PivotDateGroup::Quarters), ("日付", PivotDateGroup::Months)]);
+}
+
+// A typed Starting at / Ending at and Number of days round-trip as `autoStart="0"`, `autoEnd="0"`
+// and `groupInterval`; the end is saved as the day after Ending at.
+#[test]
+fn date_group_range_and_interval_round_trip() {
+    let mut days = level(PivotDateGroup::Days);
+    days.date_start = Some(date(2025, 4, 1));
+    days.date_end = Some(date(2025, 12, 31));
+    days.date_days = 7;
+    let wb = fiscal_workbook(vec![days.clone()], "");
+    let bytes = write_xlsx(&wb).unwrap();
+    let c = String::from_utf8(unzip(&bytes).get("xl/pivotCache/pivotCacheDefinition1.xml").unwrap().clone()).unwrap();
+    assert!(
+        c.contains("<rangePr autoStart=\"0\" autoEnd=\"0\" groupBy=\"days\" startDate=\"2025-04-01T00:00:00\" endDate=\"2026-01-01T00:00:00\" groupInterval=\"7\"/>"),
+        "{c}"
+    );
+    assert!(c.contains("<s v=\"&lt;4/1/2025\"/><s v=\"4/1/2025 - 4/7/2025\"/>"), "{c}");
+    let (back, _) = read_xlsx(&bytes).unwrap();
+    assert_eq!(back.sheet(0).unwrap().pivots[0].rows, vec![days]);
 }

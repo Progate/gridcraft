@@ -119,16 +119,42 @@ pub struct Theme {
     pub colors: [u32; 12],
     pub major_font: String,
     pub minor_font: String,
+    /// The heading font's East Asian typeface (`<a:ea>`); empty when the file did not set one.
+    #[serde(default)]
+    pub major_font_ea: String,
+    /// The body font's East Asian typeface (`<a:ea>`); empty when the file did not set one.
+    #[serde(default)]
+    pub minor_font_ea: String,
+    /// The heading font's complex-script typeface (`<a:cs>`); empty when the file did not set one.
+    #[serde(default)]
+    pub major_font_cs: String,
+    /// The body font's complex-script typeface (`<a:cs>`); empty when the file did not set one.
+    #[serde(default)]
+    pub minor_font_cs: String,
+    /// The heading font's per-script typefaces (`<a:font script="Arab" typeface="…"/>`), as
+    /// (script, typeface) in file order.
+    #[serde(default)]
+    pub major_font_scripts: Vec<(String, String)>,
+    /// The body font's per-script typefaces, as (script, typeface) in file order.
+    #[serde(default)]
+    pub minor_font_scripts: Vec<(String, String)>,
 }
 
 impl Default for Theme {
-    /// GridCraft's own default theme ("Craft"): original palette.
+    /// GridCraft's own default theme ("Craft"): original palette. The East Asian and
+    /// complex-script typefaces stay empty: the file did not set one.
     fn default() -> Self {
         Theme {
             name: "Craft".into(),
             colors: [0xFFFFFF, 0x000000, 0xE8E8E8, 0x0E2841, 0x156082, 0xE97132, 0x196B24, 0x0F9ED5, 0xA02B93, 0x4EA72E, 0x467886, 0x96607D],
             major_font: crate::DEFAULT_FONT.into(),
             minor_font: crate::DEFAULT_FONT.into(),
+            major_font_ea: String::new(),
+            minor_font_ea: String::new(),
+            major_font_cs: String::new(),
+            minor_font_cs: String::new(),
+            major_font_scripts: Vec::new(),
+            minor_font_scripts: Vec::new(),
         }
     }
 }
@@ -161,6 +187,20 @@ pub struct Font {
     pub strike: bool,
     pub color: Color,
     pub vert: VertAlign,
+    /// Windows character set the font was chosen for (178 = Arabic); kept so Excel substitutes a font for the same script.
+    #[serde(default)]
+    pub charset: Option<u8>,
+    /// Font family class (1 roman, 2 swiss, 3 modern…); `None` is swiss, the default.
+    #[serde(default)]
+    pub family: Option<u8>,
+    /// The font follows the theme's body font (`<scheme val="minor"/>`) while its face is the
+    /// theme's minor font. Fonts derived from it (bold, a colour, a size) keep the link.
+    #[serde(default = "default_minor")]
+    pub minor: bool,
+}
+
+fn default_minor() -> bool {
+    true
 }
 
 impl Eq for Font {}
@@ -168,7 +208,7 @@ impl Hash for Font {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.name.hash(h);
         self.size.to_bits().hash(h);
-        (self.bold, self.italic, self.underline, self.strike, self.color, self.vert).hash(h);
+        (self.bold, self.italic, self.underline, self.strike, self.color, self.vert, self.charset, self.family, self.minor).hash(h);
     }
 }
 
@@ -183,6 +223,9 @@ impl Default for Font {
             strike: false,
             color: Color::Auto,
             vert: VertAlign::Baseline,
+            charset: None,
+            family: None,
+            minor: true,
         }
     }
 }
@@ -308,6 +351,14 @@ pub enum VAlign {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReadingOrder {
+    #[default]
+    Context,
+    LeftToRight,
+    RightToLeft,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Alignment {
     pub h: HAlign,
     pub v: VAlign,
@@ -316,6 +367,9 @@ pub struct Alignment {
     pub indent: u8,
     /// Degrees -90..=90, or 255 for vertical stacked text.
     pub rotation: i16,
+    /// Unspecified inherits in differential styles and uses context for ordinary cells.
+    #[serde(default)]
+    pub reading_order: Option<ReadingOrder>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -339,6 +393,136 @@ pub struct Style {
     /// Number format code; "General" by default.
     pub num_fmt: NumFmt,
     pub protection: Protection,
+    /// Differential formats only.
+    #[serde(default)]
+    pub dxf_stated: DxfStated,
+    /// The named cell style the format is based on (`Bad`, `Heading 1` or a workbook's own),
+    /// saved as the cell format's `xfId`; `None` is Normal. Built-in styles go by their English
+    /// names (see [`builtin_cell_style_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_style: Option<String>,
+}
+
+/// The parts of a cell's format a cell style sets: Excel's "Style includes" (By Example) boxes,
+/// saved as the `apply…` flags of the style's `cellStyleXfs` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleIncludes {
+    pub number: bool,
+    pub alignment: bool,
+    pub font: bool,
+    pub border: bool,
+    pub fill: bool,
+    pub protection: bool,
+}
+
+impl StyleIncludes {
+    pub const ALL: StyleIncludes = StyleIncludes { number: true, alignment: true, font: true, border: true, fill: true, protection: true };
+    const NONE: StyleIncludes = StyleIncludes { number: false, alignment: false, font: false, border: false, fill: false, protection: false };
+
+    /// What the built-in style `name` sets, as Excel defines it; every part for Normal and for a
+    /// workbook's own styles.
+    pub fn of(name: &str) -> StyleIncludes {
+        let n = StyleIncludes::NONE;
+        let Some(id) = builtin_cell_style_id(name) else { return StyleIncludes::ALL };
+        match id {
+            // Comma, Currency, Percent, Comma [0], Currency [0].
+            3..=7 => StyleIncludes { number: true, ..n },
+            // Hyperlink, Followed Hyperlink, Warning Text, Title, Heading 4, Explanatory Text.
+            8 | 9 | 11 | 15 | 19 | 53 => StyleIncludes { font: true, ..n },
+            // Note.
+            10 => StyleIncludes { fill: true, border: true, ..n },
+            // Heading 1 to 3, Linked Cell, Total.
+            16..=18 | 24 | 25 => StyleIncludes { font: true, border: true, ..n },
+            // Input, Output, Calculation, Check Cell.
+            20..=23 => StyleIncludes { font: true, border: true, fill: true, ..n },
+            // Good, Bad, Neutral and the accent styles.
+            26..=52 => StyleIncludes { font: true, fill: true, ..n },
+            _ => StyleIncludes::ALL,
+        }
+    }
+}
+
+/// The built-in cell styles by `builtinId` (ECMA-376 Part 1, 18.8.7), under the English names a
+/// file's `<cellStyle name>` may localise (`悪い` for Bad in Japanese Excel).
+const BUILTIN_CELL_STYLES: &[(u32, &str)] = &[
+    (0, "Normal"),
+    (3, "Comma"),
+    (4, "Currency"),
+    (5, "Percent"),
+    (6, "Comma [0]"),
+    (7, "Currency [0]"),
+    (8, "Hyperlink"),
+    (9, "Followed Hyperlink"),
+    (10, "Note"),
+    (11, "Warning Text"),
+    (15, "Title"),
+    (16, "Heading 1"),
+    (17, "Heading 2"),
+    (18, "Heading 3"),
+    (19, "Heading 4"),
+    (20, "Input"),
+    (21, "Output"),
+    (22, "Calculation"),
+    (23, "Check Cell"),
+    (24, "Linked Cell"),
+    (25, "Total"),
+    (26, "Good"),
+    (27, "Bad"),
+    (28, "Neutral"),
+    (53, "Explanatory Text"),
+];
+
+/// The `builtinId` of a built-in cell style (`Bad` → 27, `40% - Accent2` → 35), ignoring case.
+pub fn builtin_cell_style_id(name: &str) -> Option<u32> {
+    if let Some((id, _)) = BUILTIN_CELL_STYLES.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)) {
+        return Some(*id);
+    }
+    // Accent1..6 are 29, 33, …, 49; their 20%, 40% and 60% tints follow each.
+    let (tint, rest) = match name.split_once("% - ") {
+        Some((p, r)) => (Some(p.trim()), r),
+        None => (None, name),
+    };
+    let rest = rest.get(..6).filter(|a| a.eq_ignore_ascii_case("Accent")).and(rest.get(6..))?;
+    let i: u32 = rest.parse().ok().filter(|i| (1..=6).contains(i))?;
+    let offset = match tint {
+        None => 0,
+        Some("20") => 1,
+        Some("40") => 2,
+        Some("60") => 3,
+        Some(_) => return None,
+    };
+    Some(29 + (i - 1) * 4 + offset)
+}
+
+/// The English name of the built-in cell style with `builtinId` `id`.
+pub fn builtin_cell_style_name(id: u32) -> Option<String> {
+    if let Some((_, n)) = BUILTIN_CELL_STYLES.iter().find(|(i, _)| *i == id) {
+        return Some((*n).to_string());
+    }
+    let k = id.checked_sub(29).filter(|k| *k < 24)?;
+    let accent = k / 4 + 1;
+    Some(match k % 4 {
+        0 => format!("Accent{accent}"),
+        t => format!("{}% - Accent{accent}", t * 20),
+    })
+}
+
+/// The parts a differential format states at a value its `Style` can't tell from unset: a dxf's
+/// default parts are unset, so a bold turned off, a face, a size or a protection that matches the
+/// defaults would otherwise read as nothing. The values are the style's own; this records that
+/// the format states them, and only where they match the defaults, so a format built in the app
+/// and the same format read back from a file stay equal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DxfStated {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub underline: bool,
+    pub size: bool,
+    pub name: bool,
+    /// `<scheme val>`: the theme font the face follows (`major`, `minor` or `none`).
+    pub scheme: Option<String>,
+    pub protection: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -425,6 +609,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reading_order_defaults_for_older_json_and_distinguishes_styles() {
+        let align: Alignment = serde_json::from_str(r#"{"h":"General","v":"Bottom","wrap":false,"shrink":false,"indent":0,"rotation":0}"#).unwrap();
+        assert_eq!(align.reading_order, None);
+        let mut styles = StyleTable::default();
+        let context = styles.derive(StyleId::DEFAULT, |s| s.align.reading_order = Some(ReadingOrder::Context));
+        let ltr = styles.derive(StyleId::DEFAULT, |s| s.align.reading_order = Some(ReadingOrder::LeftToRight));
+        let rtl = styles.derive(StyleId::DEFAULT, |s| s.align.reading_order = Some(ReadingOrder::RightToLeft));
+        assert_ne!(ltr, rtl);
+        assert_ne!(context, StyleId::DEFAULT);
+        assert_ne!(context, ltr);
+        assert_ne!(context, rtl);
+        assert_ne!(ltr, StyleId::DEFAULT);
+        assert_ne!(rtl, StyleId::DEFAULT);
+        assert_eq!(styles.derive(ltr, |s| s.align.reading_order = Some(ReadingOrder::RightToLeft)), rtl);
+        assert_eq!(styles.derive(rtl, |s| s.align.reading_order = Some(ReadingOrder::Context)), context);
+        assert_eq!(styles.derive(context, |s| s.align.reading_order = None), StyleId::DEFAULT);
+    }
+
+    #[test]
     fn interning() {
         let mut t = StyleTable::default();
         let bold = t.derive(StyleId::DEFAULT, |s| s.font.bold = true);
@@ -436,12 +639,79 @@ mod tests {
     }
 
     #[test]
-    fn colors() {
+    fn a_theme_saved_before_per_script_fonts_still_opens() -> Result<(), Box<dyn std::error::Error>> {
+        let mut json = serde_json::to_value(Theme::default())?;
+        let fields = json.as_object_mut().ok_or("none")?;
+        assert!(fields.remove("major_font_scripts").is_some() && fields.remove("minor_font_scripts").is_some());
+        assert_eq!(serde_json::from_value::<Theme>(json)?, Theme::default());
+        Ok(())
+    }
+
+    #[test]
+    fn colors() -> Result<(), Box<dyn std::error::Error>> {
         let th = Theme::default();
-        assert_eq!(Color::from_hex("#FF0000").unwrap().resolve(&th), Some([255, 0, 0]));
-        assert_eq!(Color::from_hex("FF00FF00").unwrap().resolve(&th), Some([0, 255, 0]));
+        assert_eq!(Color::from_hex("#FF0000").ok_or("none")?.resolve(&th), Some([255, 0, 0]));
+        assert_eq!(Color::from_hex("FF00FF00").ok_or("none")?.resolve(&th), Some([0, 255, 0]));
         assert_eq!(Color::Theme(0, -500).resolve(&th), Some([128, 128, 128]));
         assert_eq!(Color::Theme(1, 500).resolve(&th), Some([128, 128, 128]));
         assert_eq!(Color::Auto.resolve(&th), None);
+        Ok(())
+    }
+
+    #[test]
+    fn theme_json_keeps_ea_and_cs_and_reads_old_json() -> Result<(), Box<dyn std::error::Error>> {
+        // JSON written before the ea/cs fields existed still deserializes (`serde(default)`).
+        let mut old = serde_json::to_value(Theme::default())?;
+        let obj = old.as_object_mut().ok_or("none")?;
+        for key in ["major_font_ea", "minor_font_ea", "major_font_cs", "minor_font_cs"] {
+            assert!(obj.remove(key).is_some(), "the default theme serializes {key}");
+        }
+        assert_eq!(serde_json::from_value::<Theme>(old)?, Theme::default());
+
+        // Set fields serialize and come back.
+        let t = Theme {
+            major_font_ea: "游ゴシック".into(),
+            minor_font_ea: "ＭＳ Ｐゴシック".into(),
+            major_font_cs: "Arial".into(),
+            minor_font_cs: "Times New Roman".into(),
+            ..Theme::default()
+        };
+        let json = serde_json::to_string(&t)?;
+        assert!(json.contains("major_font_ea") && json.contains("游ゴシック"), "{json}");
+        assert_eq!(serde_json::from_str::<Theme>(&json)?, t);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cell_style_id_tests {
+    use super::*;
+
+    #[test]
+    fn built_in_cell_style_ids_follow_excel() {
+        for (name, id) in [
+            ("Normal", 0),
+            ("Comma", 3),
+            ("Currency [0]", 7),
+            ("Note", 10),
+            ("Title", 15),
+            ("Heading 4", 19),
+            ("Total", 25),
+            ("Bad", 27),
+            ("Accent1", 29),
+            ("20% - Accent1", 30),
+            ("60% - Accent1", 32),
+            ("Accent2", 33),
+            ("60% - Accent6", 52),
+            ("Explanatory Text", 53),
+        ] {
+            assert_eq!(builtin_cell_style_id(name), Some(id), "{name}");
+            assert_eq!(builtin_cell_style_name(id).as_deref(), Some(name), "{id}");
+        }
+        assert_eq!(builtin_cell_style_id("Accent7"), None);
+        assert_eq!(builtin_cell_style_id("Mine"), None);
+        assert!(StyleIncludes::of("Mine").border);
+        let bad = StyleIncludes::of("Bad");
+        assert!(bad.font && bad.fill && !bad.border && !bad.number && !bad.alignment);
     }
 }

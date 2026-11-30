@@ -8,22 +8,40 @@ use gridcraft_core::{CellError, CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRe
 use gridcraft_formula::Expr;
 use gridcraft_model::{
     AutoFilter, Cell, CfOperator, CfRule, CfValueKind, Comment, CondFormat, EditRange, ErrorStyle, FilterCriterion, Formula, Hyperlink, LineInfo,
-    Orientation, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineKind, Table, TableColumn, TotalsFn, Validation, ValidationKind,
-    XmlColumnPr,
+    NoteBox, NoteCorner, Orientation, PageOrder, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineKind, Table, TableColumn, TotalsFn,
+    Validation, ValidationKind, XmlColumnPr,
 };
 
 use crate::IoError;
-use crate::fmla::from_file;
+use crate::fmla::{from_file, unwrap_google_sheets};
 use crate::package::Rel;
 use crate::read::Ctx;
 use crate::styles::read_color;
 use crate::tables::{col_width_to_px, paper_name, pt_to_px};
 use crate::xml::{self, El};
 
+mod parts;
+mod rules;
+
+pub use parts::{read_autofilter, read_table};
+use parts::{read_comments, read_hyperlinks, read_note_shapes, read_threaded};
+use rules::{read_cf, read_validation};
+
 struct Shared {
     anchor: CellRef,
     expr: Option<Expr>,
     text: String,
+    unwrapped: bool,
+    /// Approximate bytes one dependent cell costs (its printed text plus its expression tree);
+    /// what exceeds [`SHARED_FORMULA_FREE_COST`] is charged against [`MAX_SHARED_FORMULA_BYTES`].
+    cost: u64,
+}
+
+/// What one sheet's hyperlinks have copied so far, across all its `<hyperlinks>` blocks.
+#[derive(Default)]
+struct LinkBudget {
+    cells: u64,
+    bytes: u64,
 }
 
 #[derive(Default)]
@@ -33,13 +51,144 @@ struct RowState {
     /// Dynamic-array spill ranges and legacy array ranges: cached values inside them (other than
     /// the anchor) are not stored, so the formula can fill them again.
     dynamic: Vec<RangeRef>,
+    /// Cells inside the ranges above, for a cap before a pathological sheet proves it itself.
+    dynamic_cells: u64,
+    /// Row-membership checks served so far, for the work cap above.
+    dynamic_checks: u64,
+    /// The cell being read lost its shared formula to a copy limit: its cached value is kept, even
+    /// inside an array range (where a formula's cached values otherwise give way to the spill).
+    shared_copy_refused: bool,
+    /// What-If Analysis data tables (`<f t="dataTable">` on the body's first cell).
+    what_if: Vec<gridcraft_model::WhatIfTable>,
     dropped: u64,
     rows: u64,
 }
 
-const MAX_HYPERLINK_CELLS: u64 = 10_000;
+/// The known dynamic range `pos` lies in, when it isn't the range's anchor: the cell's cached
+/// value gives way to the formula that will fill it (or, for a Python cell, becomes its
+/// result). Charges every scanned range against one work budget, then gives up consulting the
+/// ranges at all: the worst kind of file may then import a few cached spill values, but it
+/// never stalls the whole import.
+fn dynamic_range(st: &mut RowState, pos: CellRef) -> Option<RangeRef> {
+    if st.dynamic_checks > MAX_DYNAMIC_CHECKS || st.dynamic.is_empty() {
+        return None;
+    }
+    let ranges = st.dynamic.len();
+    let hit = st.dynamic.iter().find(|r| r.contains(pos) && r.start != pos).copied();
+    st.dynamic_checks = st.dynamic_checks.saturating_add(ranges as u64);
+    hit
+}
 
-pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoError> {
+/// Records a dynamic-array range, so its cells outside the anchor import as empty and the
+/// formula fills them again. Repeated identical anchors (a damaged or hostile sheet may repeat
+/// the same record) are recorded once, and count and area are capped: every later cell inside
+/// known range territory pays a scan proportional to what is recorded here.
+fn push_dynamic(st: &mut RowState, range: RangeRef) {
+    if st.dynamic.contains(&range) {
+        return;
+    }
+    let cells = range.count();
+    if st.dynamic.len() >= MAX_DYNAMIC_RANGES || st.dynamic_cells.saturating_add(cells) > MAX_DYNAMIC_CELLS {
+        return;
+    }
+    st.dynamic_cells = st.dynamic_cells.saturating_add(cells);
+    st.dynamic.push(range);
+}
+
+/// Forgets the range anchored at `pos` (a Python cell whose code the file doesn't hold, which
+/// keeps only its cached value): the cached values over the rest of its spill are kept as plain
+/// values too, as the file shows them, rather than left for a result that won't come. Charged
+/// like [`dynamic_range`]'s scans.
+fn forget_dynamic(st: &mut RowState, pos: CellRef) {
+    if st.dynamic_checks > MAX_DYNAMIC_CHECKS {
+        return;
+    }
+    st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
+    if let Some(i) = st.dynamic.iter().rposition(|r| r.start == pos) {
+        st.dynamic.remove(i);
+    }
+}
+
+/// Records the spill range of the Python cell read at `pos`, its anchor, when the file declares
+/// one that a result can fill: the spill then exists even when the file holds no records for its
+/// blank cells. Charged like [`dynamic_range`]'s scans.
+fn record_python_spill(st: &mut RowState, sheet: &mut Sheet, pos: CellRef) {
+    if st.dynamic_checks > MAX_DYNAMIC_CHECKS {
+        return;
+    }
+    st.dynamic_checks = st.dynamic_checks.saturating_add(st.dynamic.len() as u64);
+    let Some(r) = st.dynamic.iter().rev().find(|r| r.start == pos).copied() else { return };
+    if r.count() > 1 && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 {
+        sheet.spill_ranges.insert(pos, r);
+    }
+}
+
+/// Past the scan budget, the cells of a Python spill read afterwards were kept as plain cells, not
+/// as its spilled values, and a result rebuilt over them would block itself. Every Python spill of
+/// such a sheet keeps its values as plain values instead, with no live spill.
+fn settle_python_spills_past_budget(st: &RowState, sheet: &mut Sheet) {
+    if st.dynamic_checks <= MAX_DYNAMIC_CHECKS {
+        return;
+    }
+    let anchors: Vec<CellRef> = sheet.spill_ranges.keys().copied().filter(|a| sheet.cells.get(*a).is_some_and(|c| c.py.is_some())).collect();
+    for anchor in anchors {
+        sheet.settle_spill(anchor);
+    }
+}
+
+/// Target and tooltip bytes kept for hyperlinks of one sheet, over all cells: the same URL is
+/// copied for every cell of its range, so length × cells must stay bounded whatever the file.
+const MAX_HYPERLINK_BYTES: u64 = 8 * 1024 * 1024;
+/// Most cells one sheet's hyperlinks may cover (each cell gets its own copy of the link).
+const MAX_HYPERLINK_CELLS: u64 = 10_000;
+/// Longest hyperlink target kept, in bytes (Excel's own limit is about 2,079 characters).
+const MAX_HYPERLINK_TARGET: usize = 8_192;
+/// Longest hyperlink ScreenTip kept, in characters (Excel's limit).
+const MAX_TOOLTIP_CHARS: usize = 255;
+/// What a dependent of a shared formula may cost for free: an ordinary formula cell's worth (by
+/// [`shared_cost`], a formula of about 40 operators and operands), so a sheet of many ordinary
+/// shared formulas is never cut short however many cells share them.
+const SHARED_FORMULA_FREE_COST: u64 = 4096;
+/// Budget, per workbook, for what shared formulas cost beyond [`SHARED_FORMULA_FREE_COST`] per
+/// dependent cell: a long master copied into many cells is where the expansion multiplies the
+/// file's bytes, and this bounds it to well within a web build's memory.
+pub const MAX_SHARED_FORMULA_BYTES: u64 = 256 << 20;
+const MAX_COLUMN_ASSIGNMENTS: u64 = 1_000_000;
+/// Most dynamic-array and legacy-array ranges of one sheet.
+const MAX_DYNAMIC_RANGES: usize = 65_536;
+/// Worst-case cells inside the dynamic ranges the sheet declares. Beyond it further ranges are
+/// dropped: they would cost their storage in every membership lookup that follows.
+const MAX_DYNAMIC_CELLS: u64 = 16_000_000;
+/// Most row-membership checks the sheet's ranges may serve. Beyond it the remaining cells are
+/// imported with their cached values instead of being blanked for a spill that may still come,
+/// so adversarial range counts can't make each cell scan a long list (a real workbook has a
+/// handful of ranges).
+const MAX_DYNAMIC_CHECKS: u64 = 16_000_000;
+/// Most conditional-format range cells one sheet keeps, over all rules of an element: every
+/// rule copies its element's whole range list, so rules × ranges must stay bounded.
+const MAX_COND_CELLS: u64 = 4_000_000;
+
+fn read_sheet_format(e: &El, sheet: &mut Sheet) {
+    if let Some(h) = e.attr_f64("defaultRowHeight") {
+        let px = pt_to_px(h);
+        if px > 0.0 {
+            sheet.default_row_height = px;
+        }
+    }
+    if let Some(w) = e.attr_f64("defaultColWidth") {
+        let px = col_width_to_px(w);
+        if px > 0.0 {
+            sheet.default_col_width = px;
+        }
+    } else if let Some(b) = e.attr_f64("baseColWidth") {
+        let px = ((b.clamp(0.0, 255.0) * 7.0 + 5.0) / 8.0).ceil() * 8.0;
+        sheet.default_col_width = px as f32;
+    }
+}
+
+/// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
+/// model (pass-through keeps the other controls).
+pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     let bytes = cx.pkg.read(part)?.ok_or_else(|| IoError::Format(format!("missing part {part}")))?;
     let rels = cx.pkg.rels(part)?;
     let mut sheet = Sheet::new(name);
@@ -58,9 +207,14 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
     if st.dropped > 0 {
         cx.warn(format!("sheet \"{name}\": {} cells or rows outside the 1,048,576 × 16,384 grid were dropped", st.dropped));
     }
+    finish_rows(&mut st, &mut sheet);
     drop(bytes);
 
     let mut fit_to_page = false;
+    let mut pending_split = None;
+    let mut link_budget = LinkBudget::default();
+    let mut cf_kept_cells = 0u64;
+    let mut column_assignments_left = MAX_COLUMN_ASSIGNMENTS;
     cx.cf_ext_ids.clear();
     for e in &root.children {
         match e.name.as_str() {
@@ -68,27 +222,15 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                 if let Some(t) = e.child("tabColor") {
                     sheet.tab_color = Some(read_color(t, &cx.palette));
                 }
+                if let Some(o) = e.child("outlinePr") {
+                    sheet.summary_below = o.flag("summaryBelow", true);
+                    sheet.summary_right = o.flag("summaryRight", true);
+                }
                 fit_to_page = e.child("pageSetUpPr").is_some_and(|p| p.flag("fitToPage", false));
             }
-            "sheetViews" => read_views(e, &mut sheet),
-            "sheetFormatPr" => {
-                if let Some(h) = e.attr_f64("defaultRowHeight") {
-                    let px = pt_to_px(h);
-                    if px > 0.0 {
-                        sheet.default_row_height = px;
-                    }
-                }
-                if let Some(w) = e.attr_f64("defaultColWidth") {
-                    let px = col_width_to_px(w);
-                    if px > 0.0 {
-                        sheet.default_col_width = px;
-                    }
-                } else if let Some(b) = e.attr_f64("baseColWidth") {
-                    let px = ((b.clamp(0.0, 255.0) * 7.0 + 5.0) / 8.0).ceil() * 8.0;
-                    sheet.default_col_width = px as f32;
-                }
-            }
-            "cols" => read_cols(cx, e, &mut sheet),
+            "sheetViews" => pending_split = read_views(e, &mut sheet),
+            "sheetFormatPr" => read_sheet_format(e, &mut sheet),
+            "cols" => read_cols(cx, e, &mut sheet, &mut column_assignments_left)?,
             "mergeCells" => {
                 for m in e.kids("mergeCell") {
                     if let Some(r) = m.attr("ref").and_then(RangeRef::parse)
@@ -98,7 +240,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                     }
                 }
             }
-            "conditionalFormatting" => read_cf(cx, e, &mut sheet),
+            "conditionalFormatting" => read_cf(cx, e, &mut sheet, &mut cf_kept_cells),
             "dataValidations" => {
                 for v in e.kids("dataValidation") {
                     if let Some(v) = read_validation(v) {
@@ -106,7 +248,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                     }
                 }
             }
-            "hyperlinks" => read_hyperlinks(cx, name, e, &rels, &mut sheet),
+            "hyperlinks" => read_hyperlinks(cx, name, e, &rels, &mut sheet, &mut link_budget),
             "autoFilter" => sheet.autofilter = read_autofilter(cx, e),
             "printOptions" => {
                 sheet.print.gridlines = e.flag("gridLines", false);
@@ -126,6 +268,8 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                 if e.attr("orientation") == Some("landscape") {
                     sheet.print.orientation = Orientation::Landscape;
                 }
+                // `downThenOver` when absent (ECMA-376's default); an unknown value reads as that too.
+                sheet.print.page_order = e.attr("pageOrder").and_then(PageOrder::parse).unwrap_or_default();
                 if let Some(p) = e.attr_u32("paperSize").and_then(paper_name) {
                     sheet.print.paper = p.to_string();
                 }
@@ -158,6 +302,7 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
             }
             "rowBreaks" => sheet.print.row_breaks = e.kids("brk").filter_map(|b| b.attr_u32("id")).filter(|&r| r > 0 && r < MAX_ROWS).collect(),
             "colBreaks" => sheet.print.col_breaks = e.kids("brk").filter_map(|b| b.attr_u32("id")).filter(|&c| c > 0 && c < MAX_COLS).collect(),
+            "cellWatches" | "ignoredErrors" => read_error_checking(e, &mut sheet),
             "sheetProtection" if e.flag("sheet", false) => {
                 sheet.protection = Some(SheetProtection {
                     password: read_password(e, ""),
@@ -173,6 +318,11 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                     delete_rows: !e.flag("deleteRows", true),
                     sort: !e.flag("sort", true),
                     autofilter: !e.flag("autoFilter", true),
+                    insert_hyperlinks: !e.flag("insertHyperlinks", true),
+                    pivot_tables: !e.flag("pivotTables", true),
+                    // Objects and scenarios are protected only when the attribute says so.
+                    edit_objects: !e.flag("objects", false),
+                    edit_scenarios: !e.flag("scenarios", false),
                 });
             }
             "drawing" => {
@@ -189,6 +339,13 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
                             && let Some(mut t) = read_table(cx, &x)
                         {
                             t.id = cx.next_object_id();
+                            if let Some(file_id) = x.attr_u32("id") {
+                                let ids = x
+                                    .child("tableColumns")
+                                    .map(|c| c.kids("tableColumn").map(|tc| tc.attr_u32("id").unwrap_or(0)).collect())
+                                    .unwrap_or_default();
+                                cx.table_file_ids.push((file_id, sheet.tables.len(), ids));
+                            }
                             sheet.tables.push(t);
                         }
                     }
@@ -196,9 +353,14 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
             }
             "extLst" => read_ext(cx, e, &mut sheet),
             "protectedRanges" => read_protected_ranges(e, &mut sheet),
+            "scenarios" => read_scenarios(e, &mut sheet),
             _ => {}
         }
     }
+    apply_split(pending_split, &mut sheet);
+    own_table_shorthand(&mut sheet);
+    read_sheet_slicers(cx, &rels, &mut sheet)?;
+    let read_controls = read_form_controls(cx, &root, &rels, &mut sheet);
     // Comments are related to the sheet without an element in it.
     for rel in rels.iter().filter(|r| r.kind == "comments") {
         if let Some(x) = cx.optional_xml(&rel.target)? {
@@ -210,16 +372,103 @@ pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Sheet, IoE
             read_threaded(cx, &x, &mut sheet);
         }
     }
-    // Which notes are displayed lives in the VML shapes (`<x:Visible/>`). Best effort: the VML is
-    // only read for that flag, so a part that doesn't parse is skipped without a warning.
+    // Which notes are displayed (`<x:Visible/>`) and where their boxes sit live in the VML shapes.
+    // Best effort: the VML is only read for those, so a part that doesn't parse is skipped without
+    // a warning.
     if !sheet.comments.is_empty() {
         for rel in rels.iter().filter(|r| r.kind == "vmlDrawing") {
             if let Ok(Some(x)) = cx.pkg.read_xml(&rel.target) {
-                read_note_visibility(&x, &mut sheet, 0);
+                read_note_shapes(&x, &mut sheet, 0);
             }
         }
     }
-    Ok(sheet)
+    Ok((sheet, read_controls))
+}
+
+/// Table slicers: the sheet's slicer parts, each slicer's cache (table and column) and its
+/// drawing frame. The selection is the table's AutoFilter on that column; it moves to the sheet
+/// filter, where the slicer commands keep it.
+fn read_sheet_slicers(cx: &mut Ctx<'_>, rels: &[Rel], sheet: &mut Sheet) -> Result<(), IoError> {
+    let frames = std::mem::take(&mut cx.slicer_frames);
+    let tables = std::mem::take(&mut cx.table_file_ids);
+    for rel in rels.iter().filter(|r| r.kind == "slicer") {
+        let Some(x) = cx.optional_xml(&rel.target)? else { continue };
+        for sl in crate::slicer::read_slicers(&x) {
+            let Some(cache) = cx.slicer_caches.iter().find(|c| c.name.eq_ignore_ascii_case(&sl.cache)).cloned() else {
+                cx.warn(format!("slicer \"{}\" has no cache and was skipped", sl.name));
+                continue;
+            };
+            let Some((table_id, column_id)) = cache.table else {
+                let (Some((tab, pivot)), Some(anchor)) =
+                    (cache.pivot.clone(), frames.iter().find(|(n, _)| n.eq_ignore_ascii_case(&sl.name)).map(|(_, a)| *a))
+                else {
+                    cx.warn(format!("slicer \"{}\" has no PivotTable or isn't on the sheet's drawing; it was skipped", sl.name));
+                    continue;
+                };
+                // Connected to its PivotTable once every sheet is read (`read::connect_pivot_slicers`);
+                // the selection is the PivotTable field's hidden items.
+                let id = cx.next_object_id();
+                cx.pivot_slicers.push((id, tab, pivot));
+                sheet.slicers.push(gridcraft_model::Slicer {
+                    id,
+                    table: String::new(),
+                    caption: sl.caption.unwrap_or_else(|| cache.source.clone()),
+                    column: cache.source.clone(),
+                    anchor,
+                    selected: None,
+                    columns: sl.columns,
+                    pivot: None,
+                });
+                continue;
+            };
+            let found = tables.iter().find(|(id, _, _)| *id == table_id).and_then(|(_, ti, ids)| {
+                let ci = ids.iter().position(|c| *c == column_id)?;
+                let t = sheet.tables.get(*ti)?;
+                Some((*ti, ci, t.columns.get(ci)?.name.clone()))
+            });
+            let Some((ti, ci, column)) = found else {
+                cx.warn(format!("slicer \"{}\" filters a table on another sheet, which is not supported; it was skipped", sl.name));
+                continue;
+            };
+            let Some(anchor) = frames.iter().find(|(n, _)| n.eq_ignore_ascii_case(&sl.name)).map(|(_, a)| *a) else {
+                cx.warn(format!("slicer \"{}\" is not on the sheet's drawing and was skipped", sl.name));
+                continue;
+            };
+            let Some(t) = sheet.tables.get_mut(ti) else { continue };
+            let offset = ci as u32;
+            let selected = t.filter.iter().find(|(o, _)| *o == offset).and_then(|(_, c)| match c {
+                gridcraft_model::FilterCriterion::Values { values, .. } => Some(values.clone()),
+                _ => None,
+            });
+            // The engine keeps a table's live filter in the sheet's AutoFilter over the table.
+            if sheet.autofilter.is_none() && !t.filter.is_empty() {
+                sheet.autofilter = Some(gridcraft_model::AutoFilter { range: t.range, criteria: std::mem::take(&mut t.filter) });
+            }
+            let table = t.name.clone();
+            let id = cx.next_object_id();
+            sheet.slicers.push(gridcraft_model::Slicer {
+                id,
+                table,
+                caption: sl.caption.unwrap_or_else(|| column.clone()),
+                column,
+                anchor,
+                selected,
+                columns: sl.columns,
+                pivot: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Buttons, scroll bars and spin buttons: the `<controls>` list (also inside
+/// `mc:AlternateContent`) with its properties parts, else the shapes of the VML drawing that
+/// `<legacyDrawing r:id>` names (not the header and footer drawing of `<legacyDrawingHF>`).
+/// Returns the VML shape numbers read, so pass-through keeps only the others.
+fn read_form_controls(cx: &mut Ctx<'_>, root: &El, rels: &[Rel], sheet: &mut Sheet) -> crate::controls::ReadControls {
+    let controls = root.children.iter().filter_map(crate::controls::controls_of).next_back();
+    let vml = root.child("legacyDrawing").and_then(|e| e.attr("id"));
+    if controls.is_some() || vml.is_some() { crate::controls::read(cx, controls, vml, rels, sheet) } else { Default::default() }
 }
 
 /// A protection password hash: the iterated attributes (`algorithmName`, `hashValue`,
@@ -265,12 +514,93 @@ fn read_protected_ranges(e: &El, sheet: &mut Sheet) {
     }
 }
 
-fn read_views(e: &El, sheet: &mut Sheet) {
-    let Some(v) = e.child("sheetView") else { return };
+/// Most scenarios, and changing cells per scenario, read from a file (Excel allows 32 cells).
+const MAX_SCENARIOS: usize = 1000;
+const MAX_SCENARIO_CELLS: usize = 1000;
+/// Most Watch Window cells read from one sheet: a hostile file can't make the list huge.
+const MAX_CELL_WATCHES: usize = 10_000;
+/// Most `<ignoredError>` entries (and ranges in each) read from one sheet.
+const MAX_IGNORED_ERRORS: usize = 10_000;
+
+fn read_scenarios(e: &El, sheet: &mut Sheet) {
+    let mut list = Vec::new();
+    for sc in e.kids("scenario").take(MAX_SCENARIOS) {
+        let inputs: Vec<gridcraft_model::ScenarioInput> = sc
+            .kids("inputCells")
+            .take(MAX_SCENARIO_CELLS)
+            .filter_map(|i| {
+                Some(gridcraft_model::ScenarioInput {
+                    cell: CellRef::parse(i.attr("r")?)?,
+                    value: i.attr("val").unwrap_or("").to_string(),
+                    deleted: i.flag("deleted", false),
+                    undone: i.flag("undone", false),
+                    num_fmt_id: i.attr_u32("numFmtId"),
+                })
+            })
+            .collect();
+        list.push(gridcraft_model::ScenarioDef {
+            name: sc.attr("name").unwrap_or("").to_string(),
+            locked: sc.flag("locked", false),
+            hidden: sc.flag("hidden", false),
+            user: sc.attr("user").unwrap_or("").to_string(),
+            comment: sc.attr("comment").unwrap_or("").to_string(),
+            inputs,
+        });
+    }
+    if list.is_empty() {
+        return;
+    }
+    sheet.scenarios = Some(gridcraft_model::Scenarios {
+        current: e.attr_u32("current"),
+        show: e.attr_u32("show"),
+        sqref: e.attr("sqref").unwrap_or("").split_whitespace().filter_map(RangeRef::parse).take(MAX_SCENARIO_CELLS).collect(),
+        list,
+    });
+}
+
+/// A split `<pane>` waiting for the column widths (`<cols>` follows `<sheetViews>`).
+struct PendingSplit {
+    x: f64,
+    y: f64,
+    top_left: Option<CellRef>,
+}
+
+/// Turns a split pane's bars, in twips from the corner of the window that shows the sheetView's
+/// topLeftCell, into the model's split at the nearest cell boundaries.
+fn apply_split(p: Option<PendingSplit>, sheet: &mut Sheet) {
+    let Some(p) = p else { return };
+    use crate::sheet_write::{SPLIT_COL_HEADER_TWIPS, SPLIT_ROW_HEADER_TWIPS, split_cell};
+    let origin = sheet.view_top_left;
+    let cols = if p.x > 0.0 {
+        origin.col + split_cell(p.x, SPLIT_ROW_HEADER_TWIPS, MAX_COLS - 1 - origin.col, |c| sheet.col_width(origin.col + c))
+    } else {
+        0
+    };
+    let rows = if p.y > 0.0 {
+        origin.row + split_cell(p.y, SPLIT_COL_HEADER_TWIPS, MAX_ROWS - 1 - origin.row, |r| sheet.row_height(origin.row + r))
+    } else {
+        0
+    };
+    if rows == 0 && cols == 0 {
+        return;
+    }
+    sheet.freeze = Some((rows, cols));
+    sheet.split = true;
+    // Shown like frozen panes, the scroll position is the bottom-right pane's first cell.
+    if let Some(c) = p.top_left {
+        sheet.view_top_left = c;
+    }
+}
+
+fn read_views(e: &El, sheet: &mut Sheet) -> Option<PendingSplit> {
+    let v = e.child("sheetView")?;
+    let mut split = None;
+    sheet.tab_selected = v.flag("tabSelected", false);
     sheet.show_gridlines = v.flag("showGridLines", true);
     sheet.show_headings = v.flag("showRowColHeaders", true);
     sheet.show_formulas = v.flag("showFormulas", false);
     sheet.show_zeros = v.flag("showZeros", true);
+    sheet.show_outline_symbols = v.flag("showOutlineSymbols", true);
     sheet.right_to_left = v.flag("rightToLeft", false);
     sheet.view = v.attr("view").and_then(gridcraft_model::SheetViewMode::parse).unwrap_or_default();
     if let Some(z) = v.attr_u32("zoomScale") {
@@ -292,15 +622,23 @@ fn read_views(e: &El, sheet: &mut Sheet) {
                 }
             }
         }
+        if matches!(p.attr("state"), None | Some("split")) {
+            split = Some(PendingSplit {
+                x: p.attr_f64("xSplit").unwrap_or(0.0),
+                y: p.attr_f64("ySplit").unwrap_or(0.0),
+                top_left: p.attr("topLeftCell").and_then(CellRef::parse),
+            });
+        }
         active_pane = p.attr("activePane");
     }
     let sel = v.kids("selection").find(|s| s.attr("pane") == active_pane).or_else(|| v.kids("selection").last());
     if let Some(c) = sel.and_then(|s| s.attr("activeCell")).and_then(CellRef::parse) {
         sheet.view_active = c;
     }
+    split
 }
 
-fn read_cols(cx: &Ctx<'_>, e: &El, sheet: &mut Sheet) {
+fn read_cols(cx: &Ctx<'_>, e: &El, sheet: &mut Sheet, remaining: &mut u64) -> Result<(), IoError> {
     for c in e.kids("col") {
         let (Some(min), Some(max)) = (c.attr_u32("min"), c.attr_u32("max")) else { continue };
         if min == 0 || min > MAX_COLS || max < min {
@@ -324,14 +662,20 @@ fn read_cols(cx: &Ctx<'_>, e: &El, sheet: &mut Sheet) {
                 info.style = Some(id);
             }
         }
-        // A width equal to the default with nothing else set is noise.
-        if info == LineInfo::default() || (info.size == Some(sheet.default_col_width) && LineInfo { size: None, ..info } == LineInfo::default()) {
+        // A custom width equal to the default still pins the column (Standard Width leaves it alone).
+        if info == LineInfo::default() {
             continue;
         }
+        // Overlapping declarations repeat work even when the final map stays small.
+        // Charge the clipped span before expansion, sharing the budget across <cols> blocks.
+        *remaining = remaining
+            .checked_sub(u64::from(max - min + 1))
+            .ok_or_else(|| IoError::TooLarge(format!("sheet \"{}\": more than {MAX_COLUMN_ASSIGNMENTS} expanded column assignments", sheet.name)))?;
         for col in (min - 1)..max {
             sheet.cols.insert(col, info);
         }
     }
+    Ok(())
 }
 
 fn read_row(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, row: &El) {
@@ -450,26 +794,104 @@ fn read_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &El, pos
         return;
     }
     let dynamic = c.attr("cm").is_some();
+    st.shared_copy_refused = false;
     let formula = c.child("f").and_then(|f| read_formula(cx, st, f, pos, dynamic));
-    let value = if formula.is_none() && st.dynamic.iter().any(|r| r.contains(pos) && r.start != pos) { Value::Empty } else { value };
-    sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style });
+    // A `PY(index,0|1)` formula is a Python cell whose code is a script of the Python part. The
+    // older `PY("…",0|1)` form is read from the formula's own text: the formula parser would fold
+    // line breaks in the code. A formula naming a script the part lacks keeps only its cached
+    // values, its own and its spill's, as plain values.
+    let py = match (&formula, c.child("f")) {
+        (Some(fm), Some(f)) => crate::python_part::cell_code(&mut cx.python, fm, &f.text),
+        _ => crate::python_part::PyFormula::Not,
+    };
+    let (formula, py) = match py {
+        crate::python_part::PyFormula::Not => (formula, None),
+        crate::python_part::PyFormula::Code(py) => (None, Some(Arc::new(py))),
+        crate::python_part::PyFormula::Missing => {
+            forget_dynamic(st, pos);
+            (None, None)
+        }
+    };
+    if py.is_some() {
+        record_python_spill(st, sheet, pos);
+    }
+    // A formula without dynamic-array metadata is a legacy formula, unless entered as a
+    // Ctrl+Shift+Enter array or unwrapped from Google Sheets' export (#2871).
+    if formula.as_ref().is_some_and(|f| !f.dynamic && f.array.is_none() && f.expr_arc().is_some()) {
+        cx.legacy_formulas.push(pos);
+    }
+    let spilled_from = if formula.is_none() && py.is_none() && !st.shared_copy_refused { dynamic_range(st, pos) } else { None };
+    let python_anchor = spilled_from.is_some_and(|r| sheet.cells.get(r.start).is_some_and(|a| a.py.is_some()));
+    let value = match spilled_from {
+        // A Python cell's spilled values are kept: they are its result until it runs again.
+        Some(r) if python_anchor && r.count() <= gridcraft_model::python::MAX_RESULT_CELLS as u64 => {
+            if !value.is_empty() {
+                sheet.spill.insert(pos, value);
+            }
+            sheet.spill_ranges.insert(r.start, r);
+            Value::Empty
+        }
+        // A Python cell's range larger than a result may be is a crafted file's: it is no spill,
+        // and its cells keep the values the file shows as plain values, as when the cell keeps
+        // only its own value.
+        Some(_) if python_anchor => value,
+        // A formula's spilled values are dropped: recalculation fills them again.
+        Some(_) => Value::Empty,
+        None => value,
+    };
+    sheet.cells.set(pos, Cell { value, formula: formula.map(Arc::new), style, py });
 }
 
 fn read_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, dynamic: bool) -> Option<Formula> {
-    let model = from_file(f.text.trim());
+    // Keep the file's dynamic-array mark (and treat Google Sheets unwrapped formulas as dynamic),
+    // so saving never turns the formula into a legacy one.
+    let mut unwrapped = false;
+    let fm = read_formula_text(cx, st, f, pos, dynamic, &mut unwrapped)?;
+    let dynamic = dynamic || unwrapped;
+    Some(Formula { dynamic, ..fm })
+}
+
+fn read_formula_text(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, dynamic: bool, unwrapped: &mut bool) -> Option<Formula> {
+    let mut model = from_file(f.text.trim());
+    if let Some(known) = cx.known_function
+        && let Some(u) = unwrap_google_sheets(&model, known)
+    {
+        model = u;
+        *unwrapped = true;
+    }
     let text = model.as_str();
     match f.attr("t").unwrap_or("normal") {
         "shared" => {
             let si = f.attr_u32("si")?;
             if !text.is_empty() {
                 let expr = gridcraft_formula::parse(text).ok();
-                st.shared.insert(si, Shared { anchor: pos, expr, text: text.to_string() });
+                let cost = shared_cost(text, expr.as_ref());
+                st.shared.insert(si, Shared { anchor: pos, expr, text: text.to_string(), unwrapped: *unwrapped, cost });
                 Some(Formula::new(text))
             } else {
                 let Some(sh) = st.shared.get(&si) else {
                     cx.warn("a shared formula refers to a missing master cell; kept the cached value");
                     return None;
                 };
+                // The parser's own test: bytes first (cheap), then characters, so a multibyte
+                // master that failed to parse for another reason gets no false length warning.
+                if sh.expr.is_none()
+                    && sh.text.len() > gridcraft_formula::MAX_FORMULA_LEN
+                    && sh.text.chars().count() > gridcraft_formula::MAX_FORMULA_LEN
+                {
+                    cx.warn(format!(
+                        "a shared formula is longer than {} characters; kept the cached values of the cells that share it",
+                        gridcraft_formula::MAX_FORMULA_LEN
+                    ));
+                    st.shared_copy_refused = true;
+                    return None;
+                }
+                if !charge(&mut cx.shared_formula_bytes, extra_shared_cost(sh.cost), MAX_SHARED_FORMULA_BYTES) {
+                    cx.warn("shared formulas expand to too much data; kept the cached values of the remaining cells that share them");
+                    st.shared_copy_refused = true;
+                    return None;
+                }
+                *unwrapped |= sh.unwrapped;
                 Some(match &sh.expr {
                     Some(e) => {
                         let dr = pos.row as i64 - sh.anchor.row as i64;
@@ -487,7 +909,7 @@ fn read_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, dynam
             let mut fm = Formula::new(text);
             let range = f.attr("ref").and_then(RangeRef::parse).unwrap_or(RangeRef::cell(pos));
             if !range.is_single() {
-                st.dynamic.push(range);
+                push_dynamic(st, range);
             }
             if !dynamic {
                 fm.array = Some(range);
@@ -495,7 +917,15 @@ fn read_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, dynam
             Some(fm)
         }
         "dataTable" => {
-            cx.warn("what-if data tables are not supported; kept their values");
+            // The body's values stay as the file cached them; the table fills them again after
+            // the next edit. `r1` is the row input of a two-variable table (`dt2D`), else the
+            // one input: across the top row with `dtr`, down the left column without.
+            if let Some(t) = read_what_if_table(f, pos)
+                && st.what_if.len() < MAX_WHAT_IF_TABLES
+                && !st.what_if.iter().any(|o| o.range.intersects(&t.range))
+            {
+                st.what_if.push(t);
+            }
             None
         }
         _ => {
@@ -506,6 +936,40 @@ fn read_formula(cx: &mut Ctx<'_>, st: &mut RowState, f: &El, pos: CellRef, dynam
             }
         }
     }
+}
+
+/// What the cells read row by row leave for the sheet: Python spills past the budget and the
+/// data tables found on the way.
+fn finish_rows(st: &mut RowState, sheet: &mut Sheet) {
+    settle_python_spills_past_budget(st, sheet);
+    sheet.what_if_tables = std::mem::take(&mut st.what_if);
+}
+
+/// Data tables kept per sheet; more are read as their cached values only.
+const MAX_WHAT_IF_TABLES: usize = 1_000;
+
+/// A `<f t="dataTable" ref="C5:E10" dt2D="1" dtr="1" r1="B3" r2="B4"/>` on the body's first
+/// cell `pos`. The table's range takes in the header row and column above and left of the body.
+fn read_what_if_table(f: &El, pos: CellRef) -> Option<gridcraft_model::WhatIfTable> {
+    let body = f.attr("ref").and_then(RangeRef::parse).unwrap_or(RangeRef::cell(pos));
+    if body.start.row == 0 || body.start.col == 0 || body.start != pos {
+        return None;
+    }
+    let flag = |k: &str| f.attr(k).is_some_and(|v| v == "1" || v == "true");
+    let r1 = f.attr("r1").and_then(CellRef::parse);
+    let r2 = f.attr("r2").and_then(CellRef::parse);
+    let (row_input, col_input) = if flag("dt2D") {
+        (Some(r1?), Some(r2?))
+    } else if flag("dtr") {
+        (Some(r1?), None)
+    } else {
+        (None, Some(r1?))
+    };
+    let range = RangeRef::new(CellRef::new(body.start.row - 1, body.start.col - 1), body.end);
+    if [row_input, col_input].into_iter().flatten().any(|c| range.contains(c)) {
+        return None;
+    }
+    Some(gridcraft_model::WhatIfTable { range, row_input, col_input })
 }
 
 /// `2024-03-15`, `2024-03-15T10:30:00Z`, `10:30:00` → serial.
@@ -542,411 +1006,80 @@ pub fn parse_iso_datetime(s: &str, sys: DateSystem) -> Option<f64> {
     Some(serial)
 }
 
+/// What one dependent of a shared formula costs: its printed text plus its expression tree.
+fn shared_cost(text: &str, expr: Option<&Expr>) -> u64 {
+    let mut nodes = 0u64;
+    if let Some(e) = expr {
+        e.walk(&mut |_| nodes = nodes.saturating_add(1));
+    }
+    let node = std::mem::size_of::<Expr>() as u64;
+    (text.len() as u64).saturating_mul(2).saturating_add(nodes.saturating_mul(node)).saturating_add(64)
+}
+
+/// What one dependent of a shared formula costing `cost` is charged: its cost beyond an ordinary
+/// formula cell's.
+fn extra_shared_cost(cost: u64) -> u64 {
+    cost.saturating_sub(SHARED_FORMULA_FREE_COST)
+}
+
+/// Adds `cost` to `used` when that stays within `cap`; `false` (and `used` unchanged) otherwise.
+fn charge(used: &mut u64, cost: u64, cap: u64) -> bool {
+    match used.checked_add(cost) {
+        Some(total) if total <= cap => {
+            *used = total;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The first `max` characters of `s`.
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => s.get(..at).unwrap_or(s).to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// The Watch Window (`<cellWatches>`) and Ignore Error (`<ignoredErrors>`), the formula auditing
+/// state a sheet keeps.
+fn read_error_checking(e: &El, sheet: &mut Sheet) {
+    if e.name == "cellWatches" {
+        read_cell_watches(e, sheet);
+    } else {
+        read_ignored_errors(e, sheet);
+    }
+}
+
+/// The Watch Window's cells (`<cellWatches>`).
+fn read_cell_watches(e: &El, sheet: &mut Sheet) {
+    for w in e.kids("cellWatch").take(MAX_CELL_WATCHES) {
+        if let Some(c) = w.attr("r").and_then(CellRef::parse)
+            && !sheet.cell_watches.contains(&c)
+        {
+            sheet.cell_watches.push(c);
+        }
+    }
+}
+
+/// Ignore Error's entries (`<ignoredErrors>`): each names its cells and the rules they ignore.
+fn read_ignored_errors(e: &El, sheet: &mut Sheet) {
+    for ie in e.kids("ignoredError").take(MAX_IGNORED_ERRORS) {
+        let mut rules = gridcraft_model::ErrorRules::NONE;
+        for r in gridcraft_model::ErrorRule::ALL {
+            if ie.flag(r.attr(), false) {
+                rules.insert(r);
+            }
+        }
+        let ranges: Vec<RangeRef> = parse_sqref(ie.attr("sqref")).into_iter().take(MAX_IGNORED_ERRORS).collect();
+        if !rules.is_empty() && !ranges.is_empty() {
+            sheet.ignored_errors.push(gridcraft_model::IgnoredError { ranges, rules });
+        }
+    }
+}
+
 pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
     s.unwrap_or("").split_whitespace().filter_map(RangeRef::parse).collect()
-}
-
-fn cf_op(s: Option<&str>) -> CfOperator {
-    match s.unwrap_or("between") {
-        "notBetween" => CfOperator::NotBetween,
-        "equal" => CfOperator::Equal,
-        "notEqual" => CfOperator::NotEqual,
-        "greaterThan" => CfOperator::Greater,
-        "lessThan" => CfOperator::Less,
-        "greaterThanOrEqual" => CfOperator::GreaterOrEqual,
-        "lessThanOrEqual" => CfOperator::LessOrEqual,
-        _ => CfOperator::Between,
-    }
-}
-
-fn cfvo(e: &El) -> CfValueKind {
-    let val = e.attr("val").unwrap_or("");
-    let n = val.trim().parse::<f64>().ok().filter(|v| v.is_finite());
-    match e.attr("type").unwrap_or("num") {
-        "min" | "autoMin" => CfValueKind::Min,
-        "max" | "autoMax" => CfValueKind::Max,
-        "percent" => n.map(CfValueKind::Percent).unwrap_or_else(|| CfValueKind::Formula(from_file(val))),
-        "percentile" => n.map(CfValueKind::Percentile).unwrap_or_else(|| CfValueKind::Formula(from_file(val))),
-        "formula" => CfValueKind::Formula(from_file(val)),
-        _ => n.map(CfValueKind::Number).unwrap_or_else(|| CfValueKind::Formula(from_file(val))),
-    }
-}
-
-/// `cfvo` elements: plain children, or x14 ones with the value in an `xm:f` child.
-fn cfvos(e: &El) -> Vec<CfValueKind> {
-    e.kids("cfvo")
-        .map(|c| {
-            if c.attr("val").is_none()
-                && let Some(f) = c.child("f")
-            {
-                let mut c2 = c.clone();
-                c2.attrs.push(("val".into(), f.text.clone()));
-                return cfvo(&c2);
-            }
-            cfvo(c)
-        })
-        .collect()
-}
-
-fn read_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet) {
-    let ranges = parse_sqref(e.attr("sqref"));
-    if ranges.is_empty() {
-        return;
-    }
-    for r in e.kids("cfRule") {
-        let style = Box::new(r.attr_u32("dxfId").and_then(|i| cx.dxfs.get(i as usize)).cloned().unwrap_or_default());
-        let formulas: Vec<String> = r.kids("formula").map(|f| from_file(f.text.trim())).collect();
-        let f0 = formulas.first().cloned().unwrap_or_default();
-        let text = r.attr("text").unwrap_or("").to_string();
-        // The x14 id that links a data bar to its Excel 2010 extension (solid fill lives there).
-        let ext_id =
-            r.child("extLst").and_then(|l| l.kids("ext").find_map(|x| x.child("id"))).map(|i| i.text.trim().to_string()).filter(|i| !i.is_empty());
-        let rule = match r.attr("type").unwrap_or("") {
-            "cellIs" => CfRule::CellIs { op: cf_op(r.attr("operator")), a: f0, b: formulas.get(1).cloned(), style },
-            "expression" => CfRule::Expression { formula: f0, style },
-            "containsText" => CfRule::ContainsText { text, style },
-            "notContainsText" => CfRule::NotContainsText { text, style },
-            "beginsWith" => CfRule::BeginsWith { text, style },
-            "endsWith" => CfRule::EndsWith { text, style },
-            "containsBlanks" => CfRule::Blanks { style },
-            "notContainsBlanks" => CfRule::NoBlanks { style },
-            "containsErrors" => CfRule::Errors { style },
-            "notContainsErrors" => CfRule::NoErrors { style },
-            "duplicateValues" => CfRule::Duplicate { style },
-            "uniqueValues" => CfRule::Unique { style },
-            "top10" => {
-                CfRule::Top10 { bottom: r.flag("bottom", false), percent: r.flag("percent", false), rank: r.attr_u32("rank").unwrap_or(10), style }
-            }
-            "aboveAverage" => CfRule::AboveAverage {
-                below: !r.flag("aboveAverage", true),
-                equal: r.flag("equalAverage", false),
-                std_dev: r.attr_u32("stdDev").unwrap_or(0).min(3) as u8,
-                style,
-            },
-            "timePeriod" => CfRule::TimePeriod { period: r.attr("timePeriod").unwrap_or("today").to_string(), style },
-            "colorScale" => {
-                let Some(cs) = r.child("colorScale") else { continue };
-                let colors = cs.kids("color").map(|c| read_color(c, &cx.palette));
-                CfRule::ColorScale { stops: cfvos(cs).into_iter().zip(colors).collect() }
-            }
-            "dataBar" => {
-                let Some(db) = r.child("dataBar") else { continue };
-                let v = cfvos(db);
-                CfRule::DataBar {
-                    min: v.first().cloned().unwrap_or(CfValueKind::Min),
-                    max: v.get(1).cloned().unwrap_or(CfValueKind::Max),
-                    color: db.child("color").map(|c| read_color(c, &cx.palette)).unwrap_or_default(),
-                    gradient: true,
-                    show_value: db.flag("showValue", true),
-                }
-            }
-            "iconSet" => {
-                let Some(is) = r.child("iconSet") else { continue };
-                CfRule::IconSet {
-                    set: is.attr("iconSet").unwrap_or("3TrafficLights1").to_string(),
-                    thresholds: cfvos(is),
-                    reverse: is.flag("reverse", false),
-                    show_value: is.flag("showValue", true),
-                }
-            }
-            other => {
-                cx.warn(format!("conditional format type \"{other}\" is not supported"));
-                continue;
-            }
-        };
-        if let Some(id) = ext_id {
-            cx.cf_ext_ids.push((id, sheet.cond_formats.len()));
-        }
-        sheet.cond_formats.push(CondFormat {
-            ranges: ranges.clone(),
-            rule,
-            priority: r.attr_u32("priority").unwrap_or(0),
-            stop_if_true: r.flag("stopIfTrue", false),
-        });
-    }
-}
-
-/// A `dataValidation` (main namespace, or x14 with `xm:f` formulas and an `xm:sqref` child).
-fn read_validation(v: &El) -> Option<Validation> {
-    let sq = v.attr("sqref").map(str::to_string).or_else(|| v.child("sqref").map(|s| s.text.clone()));
-    let ranges = parse_sqref(sq.as_deref());
-    if ranges.is_empty() {
-        return None;
-    }
-    let formula = |n: &str| -> Option<String> {
-        let f = v.child(n)?;
-        let t = f.child("f").map(|x| x.text.as_str()).unwrap_or(f.text.as_str()).trim();
-        if t.is_empty() { None } else { Some(t.to_string()) }
-    };
-    let kind = match v.attr("type").unwrap_or("none") {
-        "whole" => ValidationKind::Whole,
-        "decimal" => ValidationKind::Decimal,
-        "list" => ValidationKind::List,
-        "date" => ValidationKind::Date,
-        "time" => ValidationKind::Time,
-        "textLength" => ValidationKind::TextLength,
-        "custom" => ValidationKind::Custom,
-        _ => ValidationKind::Any,
-    };
-    let mut f1 = formula("formula1").unwrap_or_default();
-    if kind == ValidationKind::List && !f1.is_empty() && !f1.starts_with('"') {
-        f1 = format!("={}", from_file(&f1));
-    } else if !f1.starts_with('"') && !f1.is_empty() {
-        f1 = from_file(&f1);
-    }
-    Some(Validation {
-        ranges,
-        kind,
-        op: cf_op(v.attr("operator")),
-        f1,
-        f2: formula("formula2").map(|f| from_file(&f)),
-        allow_blank: v.flag("allowBlank", false),
-        // `showDropDown="1"` *hides* the in-cell list arrow.
-        in_cell_dropdown: !v.flag("showDropDown", false),
-        input_title: v.attr("promptTitle").unwrap_or("").to_string(),
-        input_message: v.attr("prompt").unwrap_or("").to_string(),
-        show_input: v.flag("showInputMessage", false),
-        error_title: v.attr("errorTitle").unwrap_or("").to_string(),
-        error_message: v.attr("error").unwrap_or("").to_string(),
-        error_style: match v.attr("errorStyle") {
-            Some("warning") => ErrorStyle::Warning,
-            Some("information") => ErrorStyle::Information,
-            _ => ErrorStyle::Stop,
-        },
-        show_error: v.flag("showErrorMessage", false),
-    })
-}
-
-fn read_hyperlinks(cx: &mut Ctx<'_>, name: &str, e: &El, rels: &[Rel], sheet: &mut Sheet) {
-    let mut cells = 0u64;
-    for h in e.kids("hyperlink") {
-        let Some(range) = h.attr("ref").and_then(RangeRef::parse) else { continue };
-        let mut target = h.attr("id").and_then(|id| rels.iter().find(|r| r.id == id)).map(|r| r.target.clone()).unwrap_or_default();
-        // A relationship is a file or web page; a bare `location` is a place in this workbook.
-        let external = !target.is_empty();
-        if let Some(loc) = h.attr("location").filter(|l| !l.is_empty()) {
-            if target.is_empty() {
-                target = loc.trim_start_matches('#').to_string();
-            } else {
-                target = format!("{target}#{loc}");
-            }
-        }
-        if target.is_empty() {
-            continue;
-        }
-        let link = Hyperlink { target, tooltip: h.attr("tooltip").map(str::to_string), external };
-        for c in range.iter() {
-            if cells >= MAX_HYPERLINK_CELLS {
-                cx.warn(format!("sheet \"{name}\": hyperlinks past the first {MAX_HYPERLINK_CELLS} cells were dropped"));
-                return;
-            }
-            cells += 1;
-            sheet.hyperlinks.insert(c, link.clone());
-        }
-    }
-}
-
-fn filter_op(s: Option<&str>) -> &'static str {
-    match s.unwrap_or("equal") {
-        "lessThan" => "<",
-        "lessThanOrEqual" => "<=",
-        "notEqual" => "<>",
-        "greaterThanOrEqual" => ">=",
-        "greaterThan" => ">",
-        _ => "=",
-    }
-}
-
-pub fn read_autofilter(cx: &mut Ctx<'_>, e: &El) -> Option<AutoFilter> {
-    let range = e.attr("ref").and_then(RangeRef::parse)?;
-    let mut criteria = vec![];
-    for fc in e.kids("filterColumn") {
-        let Some(col) = fc.attr_u32("colId") else { continue };
-        let crit = if let Some(f) = fc.child("filters") {
-            FilterCriterion::Values {
-                values: f.kids("filter").filter_map(|x| x.attr("val")).map(str::to_string).collect(),
-                blanks: f.flag("blank", false),
-            }
-        } else if let Some(cf) = fc.child("customFilters") {
-            let mut it = cf.kids("customFilter").map(|c| (filter_op(c.attr("operator")).to_string(), c.attr("val").unwrap_or("").to_string()));
-            let Some(a) = it.next() else { continue };
-            FilterCriterion::Custom { a, b: it.next(), and: cf.flag("and", false) }
-        } else if let Some(t) = fc.child("top10") {
-            FilterCriterion::Top10 {
-                bottom: !t.flag("top", true),
-                percent: t.flag("percent", false),
-                count: t.attr_f64("val").unwrap_or(10.0).clamp(0.0, 1e9) as u32,
-            }
-        } else if let Some(d) = fc.child("dynamicFilter") {
-            match d.attr("type") {
-                Some("aboveAverage") => FilterCriterion::AboveAverage(true),
-                Some("belowAverage") => FilterCriterion::AboveAverage(false),
-                _ => {
-                    cx.warn("date filters in AutoFilters are not supported");
-                    continue;
-                }
-            }
-        } else if let Some(c) = fc.child("colorFilter") {
-            let Some(dxf) = c.attr_u32("dxfId").and_then(|i| cx.dxfs.get(i as usize)) else { continue };
-            if c.flag("cellColor", true) { FilterCriterion::FillColor(dxf.fill.fg) } else { FilterCriterion::FontColor(dxf.font.color) }
-        } else if let Some(i) = fc.child("iconFilter") {
-            let Some(set) = i.attr("iconSet") else { continue };
-            FilterCriterion::Icon { set: set.to_string(), id: i.attr_u32("iconId") }
-        } else {
-            continue;
-        };
-        criteria.push((col, crit));
-    }
-    Some(AutoFilter { range, criteria })
-}
-
-pub fn read_table(cx: &mut Ctx<'_>, x: &El) -> Option<Table> {
-    let range = x.attr("ref").and_then(RangeRef::parse)?;
-    let name = x.attr("displayName").or_else(|| x.attr("name")).unwrap_or("Table").to_string();
-    let header_row = x.attr_u32("headerRowCount").unwrap_or(1) > 0;
-    let totals_row = x.attr_u32("totalsRowCount").unwrap_or(0) > 0;
-    let columns = x
-        .child("tableColumns")
-        .map(|tc| {
-            tc.kids("tableColumn")
-                .map(|c| {
-                    let totals = match c.attr("totalsRowFunction").unwrap_or("none") {
-                        "average" => TotalsFn::Average,
-                        "count" => TotalsFn::Count,
-                        "countNums" => TotalsFn::CountNums,
-                        "max" => TotalsFn::Max,
-                        "min" => TotalsFn::Min,
-                        "sum" => TotalsFn::Sum,
-                        "stdDev" => TotalsFn::StdDev,
-                        "var" => TotalsFn::Var,
-                        "custom" => TotalsFn::Custom,
-                        _ => TotalsFn::None,
-                    };
-                    let totals_label = if totals == TotalsFn::Custom {
-                        c.child("totalsRowFormula").map(|f| from_file(f.text.trim()))
-                    } else {
-                        c.attr("totalsRowLabel").map(str::to_string)
-                    };
-                    TableColumn {
-                        name: xml::decode_xstring(c.attr("name").unwrap_or("")),
-                        totals,
-                        totals_label,
-                        formula: c.child("calculatedColumnFormula").map(|f| from_file(f.text.trim())),
-                        unique_name: c.attr("uniqueName").map(str::to_string),
-                        xml: c.child("xmlColumnPr").and_then(|x| {
-                            Some(XmlColumnPr {
-                                map_id: x.attr_u32("mapId")?,
-                                xpath: x.attr("xpath")?.to_string(),
-                                data_type: x.attr("xmlDataType").unwrap_or("string").to_string(),
-                                denormalized: x.flag("denormalized", false),
-                            })
-                        }),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let si = x.child("tableStyleInfo");
-    // Only XML tables are kept as such: a query table's definition hangs off the table part, which
-    // is rewritten, so it would lose it.
-    let xml_table = x.attr("tableType") == Some("xml");
-    Some(Table {
-        id: x.attr_u32("id").unwrap_or(0),
-        name,
-        range,
-        header_row,
-        totals_row,
-        columns,
-        style: si.and_then(|s| s.attr("name")).unwrap_or("").to_string(),
-        banded_rows: si.is_some_and(|s| s.flag("showRowStripes", false)),
-        banded_cols: si.is_some_and(|s| s.flag("showColumnStripes", false)),
-        first_col: si.is_some_and(|s| s.flag("showFirstColumn", false)),
-        last_col: si.is_some_and(|s| s.flag("showLastColumn", false)),
-        filter_button: x.child("autoFilter").is_some(),
-        filter: x.child("autoFilter").and_then(|e| read_autofilter(cx, e)).map(|af| af.criteria).unwrap_or_default(),
-        table_type: xml_table.then(|| "xml".to_string()),
-        connection_id: x.attr_u32("connectionId").filter(|_| xml_table),
-    })
-}
-
-fn read_comments(x: &El, sheet: &mut Sheet) {
-    let authors: Vec<String> = x.child("authors").map(|a| a.kids("author").map(|a| a.text.clone()).collect()).unwrap_or_default();
-    let Some(list) = x.child("commentList") else { return };
-    for c in list.kids("comment") {
-        let Some(cell) = c.attr("ref").and_then(CellRef::parse) else { continue };
-        let author = c.attr_u32("authorId").and_then(|i| authors.get(i as usize)).cloned().unwrap_or_default();
-        let mut text = c.child("text").map(xml::rich_text).unwrap_or_default();
-        // Excel starts a note with a bold "Author:" line.
-        if !author.is_empty()
-            && let Some(rest) = text.strip_prefix(&format!("{author}:"))
-        {
-            text = rest.strip_prefix('\n').unwrap_or(rest).to_string();
-        }
-        sheet.comments.insert(cell, Comment { author, text, replies: vec![], threaded: false, resolved: false, visible: false, dates: vec![] });
-    }
-}
-
-/// Marks the notes whose VML shape carries `<x:Visible/>` as shown. Shapes may sit in groups.
-fn read_note_visibility(x: &El, sheet: &mut Sheet, depth: usize) {
-    if depth > xml::MAX_DEPTH {
-        return;
-    }
-    for e in &x.children {
-        if e.name != "shape" {
-            read_note_visibility(e, sheet, depth + 1);
-            continue;
-        }
-        let Some(cd) = e.child("ClientData").filter(|cd| cd.attr("ObjectType") == Some("Note")) else { continue };
-        if cd.child("Visible").is_none() {
-            continue;
-        }
-        let num = |k: &str| cd.child(k).and_then(|v| v.text.trim().parse::<u32>().ok());
-        if let (Some(row), Some(col)) = (num("Row"), num("Column"))
-            && let Some(c) = sheet.comments.get_mut(&CellRef::new(row, col))
-            && !c.threaded
-        {
-            c.visible = true;
-        }
-    }
-}
-
-fn read_threaded(cx: &Ctx<'_>, x: &El, sheet: &mut Sheet) {
-    let mut by_id: HashMap<String, CellRef> = HashMap::new();
-    let mut replies: Vec<(String, String, String, String)> = vec![];
-    for t in x.kids("threadedComment") {
-        let Some(cell) = t.attr("ref").and_then(CellRef::parse) else { continue };
-        let author = t.attr("personId").and_then(|p| cx.persons.get(p)).cloned().unwrap_or_default();
-        let text = t.child("text").map(|e| e.text.clone()).unwrap_or_default();
-        let date = t.attr("dT").unwrap_or("").to_string();
-        match t.attr("parentId") {
-            Some(p) => replies.push((p.to_string(), author, text, date)),
-            None => {
-                if let Some(id) = t.attr("id") {
-                    by_id.insert(id.to_string(), cell);
-                }
-                let dates = if date.is_empty() { vec![] } else { vec![date] };
-                sheet
-                    .comments
-                    .insert(cell, Comment { author, text, replies: vec![], threaded: true, resolved: t.flag("done", false), visible: false, dates });
-            }
-        }
-    }
-    // Replies in file order; ones whose thread is missing are dropped.
-    for (parent, author, text, date) in replies {
-        if let Some(c) = by_id.get(&parent)
-            && let Some(cm) = sheet.comments.get_mut(c)
-        {
-            if !date.is_empty() {
-                // `dates[0]` is the thread, `dates[i + 1]` reply i; unknown dates stay empty.
-                let at = cm.replies.len() + 1;
-                if cm.dates.len() < at {
-                    cm.dates.resize(at, String::new());
-                }
-                cm.dates.push(date);
-            }
-            cm.replies.push((author, text));
-        }
-    }
 }
 
 /// Worksheet extensions: x14 data validations and sparklines.
@@ -962,7 +1095,10 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet) {
                     }
                 }
                 "sparklineGroups" => {
-                    for g in c.kids("sparklineGroup") {
+                    for (gi, g) in c.kids("sparklineGroup").enumerate() {
+                        // A group of several sparklines stays one group; a lone one needs no id.
+                        let n = g.child("sparklines").map_or(0, |s| s.kids("sparkline").count());
+                        let group = if n > 1 { u32::try_from(gi + 1).unwrap_or(u32::MAX) } else { 0 };
                         let kind = match g.attr("type") {
                             Some("column") => SparklineKind::Column,
                             Some("stacked") => SparklineKind::WinLoss,
@@ -970,10 +1106,11 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet) {
                         };
                         let color = g.child("colorSeries").map(|c| read_color(c, &cx.palette)).unwrap_or_default();
                         let markers = g.flag("markers", false);
+                        let (high, low) = (g.flag("high", false), g.flag("low", false));
                         for s in g.child("sparklines").map(|s| s.kids("sparkline").collect::<Vec<_>>()).unwrap_or_default() {
                             let source = s.child("f").map(|f| f.text.trim().to_string()).unwrap_or_default();
                             if let Some(cell) = s.child("sqref").and_then(|q| CellRef::parse(q.text.trim())) {
-                                sheet.sparklines.push(Sparkline { cell, source, kind, color, markers });
+                                sheet.sparklines.push(Sparkline { cell, source, kind, color, markers, high, low, group });
                             }
                         }
                     }
@@ -1001,9 +1138,77 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet) {
     }
 }
 
+/// Excel names the table in every structured reference it saves, a table's own cells and
+/// calculated columns too (`Sales[[#This Row],[Units]]`), and shows those this-row references to
+/// their own table as `[@Units]`: they are read back in that form, the one typing gives.
+fn own_table_shorthand(sheet: &mut Sheet) {
+    let tables: Vec<(String, RangeRef)> = sheet.tables.iter().map(|t| (t.name.clone(), t.range)).collect();
+    for (name, range) in &tables {
+        let found: Vec<(CellRef, Formula)> = sheet
+            .cells
+            .iter_range(*range)
+            .filter_map(|(c, cell)| {
+                let f = cell.formula.as_ref()?;
+                let e = f.with_expr(|e| crate::fmla::own_table_shorthand(e, name))??;
+                Some((c, Formula { text: gridcraft_formula::print(&e), expr: Some(std::sync::Arc::new(e)), array: f.array, dynamic: f.dynamic }))
+            })
+            .collect();
+        for (c, f) in found {
+            if let Some(cell) = sheet.cells.get_mut(c) {
+                cell.formula = Some(std::sync::Arc::new(f));
+            }
+        }
+    }
+    for t in sheet.tables.iter_mut() {
+        let name = t.name.clone();
+        for col in t.columns.iter_mut() {
+            if let Some(text) = col.formula.as_deref()
+                && let Ok(e) = gridcraft_formula::parse(text)
+                && let Some(short) = crate::fmla::own_table_shorthand(&e, &name)
+            {
+                col.formula = Some(gridcraft_formula::print(&short));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_formula_budget_stops_expansion() {
+        let expr = gridcraft_formula::parse("SUM(1,2,3)").ok();
+        let cost = shared_cost("SUM(1,2,3)", expr.as_ref());
+        assert!(cost > 64 + 4 * std::mem::size_of::<Expr>() as u64);
+        let cap = cost * 3;
+        let mut used = 0;
+        assert!((0..3).all(|_| charge(&mut used, cost, cap)));
+        assert!(!charge(&mut used, cost, cap));
+        assert_eq!(used, cap);
+        assert!(!charge(&mut used, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn ordinary_shared_formulas_are_free_and_long_ones_pay_their_excess() {
+        let text = r#"IF(AND(A1>0,B1<>""),VLOOKUP(C1,Sheet2!$A$1:$D$500,4,FALSE)*SUM(D1:D10)/COUNT(D1:D10),IFERROR(E1/F1,0))"#;
+        let expr = gridcraft_formula::parse(text).ok();
+        assert!(expr.is_some());
+        assert_eq!(extra_shared_cost(shared_cost(text, expr.as_ref())), 0, "an ordinary formula costs nothing extra");
+        let long = vec![format!("SUM({}1)", "1,".repeat(199)); 10].join("+");
+        let expr = gridcraft_formula::parse(&long).ok();
+        assert!(expr.is_some());
+        let cost = shared_cost(&long, expr.as_ref());
+        assert_eq!(extra_shared_cost(cost), cost - SHARED_FORMULA_FREE_COST);
+        // A few thousand copies of a long master no longer fit the budget.
+        assert!(extra_shared_cost(cost).saturating_mul(10_000) > MAX_SHARED_FORMULA_BYTES);
+    }
+
+    #[test]
+    fn truncate_keeps_whole_characters() {
+        assert_eq!(truncate_chars("ab\u{e9}d", 3), "ab\u{e9}");
+        assert_eq!(truncate_chars("ab", 3), "ab");
+    }
 
     #[test]
     fn iso_dates() {

@@ -1,24 +1,65 @@
 //! A tiny, self-contained PDF 1.7 writer for GridCraft's print and PDF export.
 //!
 //! - The 14 standard fonts (no embedding) with WinAnsiEncoding, plus approximate width tables
-//!   ([`text_width`]) so callers can measure, align and wrap text.
+//!   ([`text_width`]) so callers can measure, align and wrap text. Characters outside
+//!   WinAnsiEncoding (CJK and other scripts) are set in an embedded subset of an installed font
+//!   that has them, which the caller supplies through [`PdfDoc::set_font_resolver`] (see
+//!   [`EmbeddedFont`]). Without one, or when no font has the glyph, they are set in a predefined,
+//!   non-embedded Adobe-GB1 CID font with the `UniGB-UTF16-H` CMap instead of being replaced by
+//!   `?`. Symbol uses its own built-in encoding ([`symbol_code`]), for Greek letters and
+//!   mathematical operators.
 //! - Vector drawing: rectangles, lines (solid or dashed), polygons, circles (Bézier), clipping.
 //! - RGBA images as RGB image XObjects with a soft mask for alpha (run-length encoded).
 //! - Coordinates are points with a **top-left origin** (y grows down); text `y` is the baseline.
 //!
-//! Streams are written uncompressed (images use the trivial RunLengthDecode filter) so the crate
-//! needs no dependencies.
+//! Streams are written uncompressed (images use the trivial RunLengthDecode filter). The only
+//! dependencies are the font parser and subsetter that embedded fonts need.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod embed;
 mod metrics;
+mod symbol;
+
+pub use embed::{EmbeddedFont, FontRequest, FontResolver, MAX_FONT_BYTES, Script};
+pub use symbol::{symbol_code, symbol_width};
+
+use embed::{SharedFonts, Target};
 
 use std::fmt::Write as _;
 
 /// RGB colour, 0–255 per channel.
 pub type Rgb = [u8; 3];
 
-/// The standard 14 fonts minus Symbol and ZapfDingbats.
+/// A point in page coordinates, measured from the top-left corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// A page-space rectangle described by its top-left corner and extent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+/// The standard 14 fonts minus ZapfDingbats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Font {
     #[default]
@@ -34,7 +75,12 @@ pub enum Font {
     CourierBold,
     CourierOblique,
     CourierBoldOblique,
+    /// Greek letters and mathematical symbols, in the font's own encoding.
+    Symbol,
 }
+
+/// How many fonts a document can use.
+const FONT_COUNT: usize = 13;
 
 /// A font family for [`Font::styled`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -46,7 +92,7 @@ pub enum Family {
 }
 
 impl Font {
-    pub const ALL: [Font; 12] = [
+    pub const ALL: [Font; FONT_COUNT] = [
         Font::Helvetica,
         Font::HelveticaBold,
         Font::HelveticaOblique,
@@ -59,6 +105,7 @@ impl Font {
         Font::CourierBold,
         Font::CourierOblique,
         Font::CourierBoldOblique,
+        Font::Symbol,
     ];
 
     /// PostScript base font name.
@@ -76,6 +123,7 @@ impl Font {
             Font::CourierBold => "Courier-Bold",
             Font::CourierOblique => "Courier-Oblique",
             Font::CourierBoldOblique => "Courier-BoldOblique",
+            Font::Symbol => "Symbol",
         }
     }
 
@@ -101,6 +149,27 @@ impl Font {
         }
     }
 
+    /// Whether this is a bold face.
+    pub fn is_bold(self) -> bool {
+        matches!(
+            self,
+            Font::HelveticaBold | Font::HelveticaBoldOblique | Font::TimesBold | Font::TimesBoldItalic | Font::CourierBold | Font::CourierBoldOblique
+        )
+    }
+
+    /// Whether this is an italic or oblique face.
+    pub fn is_italic(self) -> bool {
+        matches!(
+            self,
+            Font::HelveticaOblique
+                | Font::HelveticaBoldOblique
+                | Font::TimesItalic
+                | Font::TimesBoldItalic
+                | Font::CourierOblique
+                | Font::CourierBoldOblique
+        )
+    }
+
     /// Picks a standard family for a font name: serif faces map to Times, monospaced ones to
     /// Courier, everything else to Helvetica.
     pub fn family_for(name: &str) -> Family {
@@ -116,8 +185,20 @@ impl Font {
         }
     }
 
+    /// Whether this font can show `c` by itself (in its own encoding; for the text faces,
+    /// without the CID fallback).
+    pub fn can_encode(self, c: char) -> bool {
+        match self {
+            Font::Symbol => symbol_code(c).is_some(),
+            _ => c == '?' || win_ansi(c) != b'?',
+        }
+    }
+
     /// Advance width of a character in 1/1000 em.
     pub fn char_width(self, c: char) -> u16 {
+        if self == Font::Symbol {
+            return symbol_code(c).and_then(symbol_width).unwrap_or(500);
+        }
         let table: Option<&[u16; 95]> = match self {
             Font::Helvetica | Font::HelveticaOblique => Some(&metrics::HELVETICA),
             Font::HelveticaBold | Font::HelveticaBoldOblique => Some(&metrics::HELVETICA_BOLD),
@@ -125,6 +206,9 @@ impl Font {
             Font::TimesBold | Font::TimesBoldItalic => Some(&metrics::TIMES_BOLD),
             _ => None,
         };
+        if needs_cid(c) {
+            return CID_WIDTH;
+        }
         let Some(table) = table else { return 600 };
         let ascii = |c: char| -> Option<u16> {
             let i = (c as u32).checked_sub(32)? as usize;
@@ -189,12 +273,54 @@ pub fn win_ansi(c: char) -> u8 {
     }
 }
 
+/// Index of the CID font in a page's font flags (after the [`Font::ALL`] faces).
+const CID_FONT: usize = Font::ALL.len();
+/// Number of font resources a page can use.
+const FONT_SLOTS: usize = CID_FONT + 1;
+/// Base font of the CID font used for characters WinAnsiEncoding lacks.
+const CID_BASE_FONT: &str = "STSong-Light";
+/// Default glyph width of the CID font (full-width), in 1/1000 em.
+const CID_WIDTH: u16 = 1000;
+
+/// True when `c` has no WinAnsiEncoding byte and is drawn with the CID font.
+fn needs_cid(c: char) -> bool {
+    !c.is_control() && c != '?' && win_ansi(c) == b'?'
+}
+
+/// A PDF hex string `< … >` of `text` in UTF-16BE (the `UniGB-UTF16-H` encoding).
+fn pdf_utf16_string(text: &str) -> String {
+    let mut s = String::with_capacity(text.len() * 4 + 2);
+    s.push('<');
+    for unit in text.encode_utf16() {
+        let _ = write!(s, "{unit:04X}");
+    }
+    s.push('>');
+    s
+}
+
+/// A PDF hex string `< … >` of two-byte CIDs (the `Identity-H` encoding).
+fn pdf_cid_string(cids: &[u16]) -> String {
+    let mut s = String::with_capacity(cids.len() * 4 + 2);
+    s.push('<');
+    for cid in cids {
+        let _ = write!(s, "{cid:04X}");
+    }
+    s.push('>');
+    s
+}
+
 /// A PDF literal string `( … )` for `text` in WinAnsiEncoding.
 fn pdf_string(text: &str) -> String {
+    pdf_string_in(text, false)
+}
+
+/// A PDF literal string for `text` in WinAnsiEncoding, or in Symbol's encoding (where a
+/// character Symbol lacks becomes `?`).
+fn pdf_string_in(text: &str, symbol: bool) -> String {
     let mut s = String::with_capacity(text.len() + 2);
     s.push('(');
     for c in text.chars() {
-        let b = win_ansi(c);
+        let b = if symbol { symbol_code(c).unwrap_or(b'?') } else { win_ansi(c) };
         match b {
             b'(' | b')' | b'\\' => {
                 s.push('\\');
@@ -208,6 +334,19 @@ fn pdf_string(text: &str) -> String {
     }
     s.push(')');
     s
+}
+
+/// URI actions use byte strings. Percent-encode non-ASCII UTF-8 before PDF string escaping.
+fn pdf_uri_string(uri: &str) -> String {
+    let mut ascii = String::with_capacity(uri.len());
+    for byte in uri.bytes() {
+        if byte.is_ascii() {
+            ascii.push(byte as char);
+        } else {
+            let _ = write!(ascii, "%{byte:02X}");
+        }
+    }
+    pdf_string(&ascii)
 }
 
 /// A number for a content stream: finite, short.
@@ -260,13 +399,52 @@ struct ImageData {
     alpha: Option<Vec<u8>>,
 }
 
+enum LinkTarget {
+    Uri(String),
+    Page { index: usize, x: f32, y: f32 },
+}
+
+struct LinkAnnotation {
+    /// PDF coordinates, with the origin at the bottom left.
+    rect: [f32; 4],
+    target: LinkTarget,
+}
+
+/// How a run of text is set, for [`Page::text_styled`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle<'a> {
+    /// The standard font for the characters WinAnsiEncoding has; its weight and slant also pick
+    /// the face of `family`.
+    pub font: Font,
+    /// The family the text is formatted with (a cell's font name), embedded for the characters
+    /// outside WinAnsiEncoding when it is installed and has them. Empty: only the system fallback
+    /// fonts are tried.
+    pub family: &'a str,
+    pub size: f32,
+    pub color: Rgb,
+}
+
+/// Where one character of a text run goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKey {
+    /// The standard font, in WinAnsiEncoding.
+    Standard,
+    /// An embedded font (slot).
+    Embedded(usize),
+    /// The predefined CID font.
+    Predefined,
+}
+
 /// A page under construction. Obtain one with [`PdfDoc::add_page`].
 pub struct Page {
     width: f32,
     height: f32,
     content: String,
-    fonts: [bool; 12],
+    fonts: [bool; FONT_SLOTS],
+    /// The document's embedded fonts.
+    embedded: SharedFonts,
     images: Vec<ImageData>,
+    links: Vec<LinkAnnotation>,
     depth: u32,
 }
 
@@ -275,6 +453,8 @@ pub struct Page {
 const MAX_PAGE_CONTENT: usize = 64 * 1024 * 1024;
 /// Largest image (pixels) embedded.
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+const MAX_PAGE_LINKS: usize = 4096;
+const MAX_LINK_URI_BYTES: usize = 4096;
 
 impl Page {
     pub fn width(&self) -> f32 {
@@ -293,6 +473,43 @@ impl Page {
         if !self.full() {
             self.content.push_str(s);
             self.content.push('\n');
+        }
+    }
+
+    fn link_rect(&self, rect: Rect) -> Option<[f32; 4]> {
+        let Rect { x, y, width, height } = rect;
+        if !finite(&[x, y, width, height]) || !extent(width) || !extent(height) || self.links.len() >= MAX_PAGE_LINKS {
+            return None;
+        }
+        let (right, bottom) = (x + width, y + height);
+        if !finite(&[right, bottom]) {
+            return None;
+        }
+        let (left, right) = (x.max(0.0), right.min(self.width));
+        let (top, bottom) = (y.max(0.0), bottom.min(self.height));
+        (right > left && bottom > top).then(|| [left, self.y(bottom), right, self.y(top)])
+    }
+
+    /// Adds an invisible clickable area for an external URI. Invalid or excessive links are ignored.
+    pub fn link_uri(&mut self, x: f32, y: f32, w: f32, h: f32, uri: &str) {
+        let allowed = uri
+            .split_once(':')
+            .is_some_and(|(scheme, rest)| matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto") && !rest.is_empty());
+        if !allowed || uri.len() > MAX_LINK_URI_BYTES || uri.chars().any(char::is_control) {
+            return;
+        }
+        if let Some(rect) = self.link_rect(Rect::new(x, y, w, h)) {
+            self.links.push(LinkAnnotation { rect, target: LinkTarget::Uri(uri.to_string()) });
+        }
+    }
+
+    /// Adds a link to a location on another page of this document (zero-based page index).
+    pub fn link_page(&mut self, rect: Rect, page: usize, target: Point) {
+        if !finite(&[target.x, target.y]) {
+            return;
+        }
+        if let Some(rect) = self.link_rect(rect) {
+            self.links.push(LinkAnnotation { rect, target: LinkTarget::Page { index: page, x: target.x, y: target.y } });
         }
     }
 
@@ -331,12 +548,12 @@ impl Page {
     }
 
     pub fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Rgb) {
-        self.stroke_line_dashed(x0, y0, x1, y1, width, color, &[]);
+        self.stroke_line_dashed(Point::new(x0, y0), Point::new(x1, y1), width, color, &[]);
     }
 
     /// A line with a dash pattern (`[on, off, …]` in points; empty = solid).
-    pub fn stroke_line_dashed(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Rgb, dash: &[f32]) {
-        if !finite(&[x0, y0, x1, y1]) {
+    pub fn stroke_line_dashed(&mut self, start: Point, end: Point, width: f32, color: Rgb, dash: &[f32]) {
+        if !finite(&[start.x, start.y, end.x, end.y]) {
             return;
         }
         let s = format!(
@@ -344,10 +561,10 @@ impl Page {
             rgb_op(color, true),
             n(stroke_width(width)),
             dash_values(dash),
-            n(x0),
-            n(self.y(y0)),
-            n(x1),
-            n(self.y(y1))
+            n(start.x),
+            n(self.y(start.y)),
+            n(end.x),
+            n(self.y(end.y))
         );
         self.op(&s);
     }
@@ -450,40 +667,100 @@ impl Page {
 
     /// Text with its baseline starting at `(x, y)`.
     pub fn text(&mut self, x: f32, y: f32, size: f32, font: Font, color: Rgb, text: &str) {
-        self.text_rotated(x, y, size, font, color, text, 0.0);
+        self.text_rotated(Point::new(x, y), size, font, color, text, 0.0);
     }
 
     /// Text rotated by `angle` radians (clockwise on the page, like the y-down coordinate
     /// system) about its baseline origin.
-    pub fn text_rotated(&mut self, x: f32, y: f32, size: f32, font: Font, color: Rgb, text: &str, angle: f32) {
-        if text.is_empty() || !extent(size) || !finite(&[x, y]) {
+    pub fn text_rotated(&mut self, origin: Point, size: f32, font: Font, color: Rgb, text: &str, angle: f32) {
+        self.text_styled(origin, angle, TextStyle { font, family: "", size, color }, text);
+    }
+
+    /// Text in `style`, rotated by `angle` radians like [`Page::text_rotated`]. Characters outside
+    /// WinAnsiEncoding are drawn with `style.family` when it is installed and has them, else with
+    /// a system font for their script (see [`PdfDoc::set_font_resolver`]).
+    pub fn text_styled(&mut self, origin: Point, angle: f32, style: TextStyle<'_>, text: &str) {
+        let TextStyle { font, family, size, color } = style;
+        if text.is_empty() || !extent(size) || !finite(&[origin.x, origin.y]) {
             return;
         }
         let fi = font.index();
-        if let Some(f) = self.fonts.get_mut(fi) {
-            *f = true;
-        }
+        let outline = n(size.min(10_000.0) * 0.03);
+        let size = n(size.min(10_000.0));
         let (sn, cs) = if angle.is_finite() { angle.sin_cos() } else { (0.0, 1.0) };
         // Clockwise in y-down = counter-clockwise negated in PDF's y-up space.
-        let s = format!(
-            "BT\n{}\n/F{} {} Tf\n{} {} {} {} {} {} Tm\n{} Tj\nET",
-            rgb_op(color, false),
-            fi + 1,
-            n(size.min(10_000.0)),
-            n(cs),
-            n(-sn),
-            n(sn),
-            n(cs),
-            n(x),
-            n(self.y(y)),
-            pdf_string(text)
-        );
+        let mut s = format!("BT\n{}\n{} {} {} {} {} {} Tm\n", rgb_op(color, false), n(cs), n(-sn), n(sn), n(cs), n(origin.x), n(self.y(origin.y)));
+        // Symbol text is one run in Symbol's own encoding (the CID font has no maths symbols).
+        if font == Font::Symbol {
+            if let Some(f) = self.fonts.get_mut(fi) {
+                *f = true;
+            }
+            let _ = writeln!(s, "/F{} {} Tf\n{} Tj", fi + 1, size, pdf_string_in(text, true));
+            s.push_str("ET");
+            self.op(&s);
+            return;
+        }
+        // Runs of WinAnsi text use `font`; runs it cannot encode use an embedded font that has
+        // the glyphs, else the predefined CID font. Each `Tj` advances the text position, so the
+        // runs follow each other on the baseline.
+        let fonts = std::sync::Arc::clone(&self.embedded);
+        let mut set = text.chars().any(needs_cid).then(|| embed::lock(&fonts));
+        let (bold, italic) = (font.is_bold(), font.is_italic());
+        let mut route = |c: char| -> (RunKey, u16) {
+            match set.as_mut().filter(|_| needs_cid(c)) {
+                None if needs_cid(c) => (RunKey::Predefined, 0),
+                None => (RunKey::Standard, 0),
+                Some(set) => match set.target(family, bold, italic, c) {
+                    Target::Embedded(slot, cid) => (RunKey::Embedded(slot), cid),
+                    Target::Predefined => (RunKey::Predefined, 0),
+                },
+            }
+        };
+        let routed: Vec<(char, RunKey, u16)> = text
+            .chars()
+            .map(|c| {
+                let (key, cid) = route(c);
+                (c, key, cid)
+            })
+            .collect();
+        let mut i = 0;
+        while let Some(&(_, key, _)) = routed.get(i) {
+            let end = routed[i..].iter().position(|(_, k, _)| *k != key).map_or(routed.len(), |n| i + n);
+            let run = &routed[i..end];
+            i = end;
+            match key {
+                RunKey::Standard | RunKey::Predefined => {
+                    let text: String = run.iter().map(|(c, _, _)| *c).collect();
+                    let (slot, string) = if key == RunKey::Predefined { (CID_FONT, pdf_utf16_string(&text)) } else { (fi, pdf_string(&text)) };
+                    if let Some(f) = self.fonts.get_mut(slot) {
+                        *f = true;
+                    }
+                    let _ = writeln!(s, "/F{} {} Tf\n{} Tj", slot + 1, size, string);
+                }
+                RunKey::Embedded(slot) => {
+                    let cids: Vec<u16> = run.iter().map(|(_, _, cid)| *cid).collect();
+                    // A regular face asked to be bold is filled and stroked with a thin outline.
+                    let fake_bold = bold && set.as_ref().is_some_and(|set| set.needs_fake_bold(slot));
+                    if fake_bold {
+                        let _ = writeln!(s, "{}\n2 Tr {} w", rgb_op(color, true), outline);
+                    }
+                    let _ = writeln!(s, "/E{} {} Tf\n{} Tj", slot + 1, size, pdf_cid_string(&cids));
+                    if fake_bold {
+                        s.push_str("0 Tr\n");
+                    }
+                }
+            }
+        }
+        drop(set);
+        s.push_str("ET");
         self.op(&s);
     }
 
     /// Draws an RGBA image (`pw`×`ph` pixels, row-major, straight alpha) into the box
     /// `(x, y, w, h)`. Malformed or oversized buffers are ignored.
-    pub fn image_rgba(&mut self, x: f32, y: f32, w: f32, h: f32, rgba: &[u8], pw: u32, ph: u32) {
+    pub fn image_rgba(&mut self, destination: Rect, rgba: &[u8], pixel_size: [u32; 2]) {
+        let Rect { x, y, width: w, height: h } = destination;
+        let [pw, ph] = pixel_size;
         let px = pw as u64 * ph as u64;
         if pw == 0 || ph == 0 || px > MAX_IMAGE_PIXELS || (rgba.len() as u64) < px * 4 || !(extent(w) && extent(h) && finite(&[x, y])) {
             return;
@@ -516,6 +793,8 @@ pub struct Info {
 pub struct PdfDoc {
     pages: Vec<Page>,
     pub info: Info,
+    /// Embedded fonts, shared with the pages that draw with them.
+    fonts: SharedFonts,
 }
 
 /// PackBits-style run-length encoding (PDF `RunLengthDecode`).
@@ -579,11 +858,28 @@ impl PdfDoc {
         PdfDoc::default()
     }
 
+    /// Sets where fonts for characters outside WinAnsiEncoding come from. The resolver is asked
+    /// lazily, the first time a text run needs a family or script, and each answer is subset to
+    /// the glyphs used and embedded. Without a resolver those characters use the predefined,
+    /// non-embedded CID font, which viewers without that font draw wrongly or not at all.
+    pub fn set_font_resolver(&mut self, resolver: FontResolver) {
+        embed::lock(&self.fonts).set_resolver(Some(resolver));
+    }
+
     /// Adds a page of `width_pt` × `height_pt` points and returns it for drawing.
     pub fn add_page(&mut self, width_pt: f32, height_pt: f32) -> &mut Page {
         let width = if width_pt.is_finite() { width_pt.clamp(3.0, 14_400.0) } else { 612.0 };
         let height = if height_pt.is_finite() { height_pt.clamp(3.0, 14_400.0) } else { 792.0 };
-        self.pages.push(Page { width, height, content: String::new(), fonts: [false; 12], images: Vec::new(), depth: 0 });
+        self.pages.push(Page {
+            width,
+            height,
+            content: String::new(),
+            fonts: [false; FONT_SLOTS],
+            embedded: std::sync::Arc::clone(&self.fonts),
+            images: Vec::new(),
+            links: Vec::new(),
+            depth: 0,
+        });
         let i = self.pages.len() - 1;
         &mut self.pages[i]
     }
@@ -603,29 +899,68 @@ impl PdfDoc {
             self.add_page(612.0, 792.0);
         }
         // Object numbering: 1 catalog, 2 page tree, 3 info, then fonts, then per page.
-        let mut used = [false; 12];
+        let mut used = [false; FONT_SLOTS];
         for p in &self.pages {
             for (u, f) in used.iter_mut().zip(p.fonts.iter()) {
                 *u |= *f;
             }
         }
         let mut next = 4u32;
-        let mut font_ids = [0u32; 12];
+        let mut font_ids = [0u32; FONT_SLOTS];
         for (i, u) in used.iter().enumerate() {
             if *u {
                 font_ids[i] = next;
-                next += 1;
+                // The CID font also needs its descendant font and font descriptor.
+                next += if i == CID_FONT { 3 } else { 1 };
             }
         }
         let mut objects: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut kids = Vec::new();
+        let mut annotations = Vec::new();
+        let page_count = self.pages.len();
         let mut font_dict = String::new();
         for (i, id) in font_ids.iter().enumerate() {
             if *id != 0 {
                 let _ = write!(font_dict, "/F{} {} 0 R ", i + 1, id);
+                if i == CID_FONT {
+                    let (cid_id, desc_id) = (id + 1, id + 2);
+                    objects.push((
+                        *id,
+                        format!(
+                            "<< /Type /Font /Subtype /Type0 /BaseFont /{CID_BASE_FONT} /Encoding /UniGB-UTF16-H /DescendantFonts [{cid_id} 0 R] >>"
+                        )
+                        .into_bytes(),
+                    ));
+                    objects.push((
+                        cid_id,
+                        format!(
+                            "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /{CID_BASE_FONT} /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor {desc_id} 0 R /DW {CID_WIDTH} >>"
+                        )
+                        .into_bytes(),
+                    ));
+                    objects.push((
+                        desc_id,
+                        format!(
+                            "<< /Type /FontDescriptor /FontName /{CID_BASE_FONT} /Flags 6 /FontBBox [-25 -254 1000 880] /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 880 /StemV 93 >>"
+                        )
+                        .into_bytes(),
+                    ));
+                    continue;
+                }
                 let name = Font::ALL.get(i).copied().unwrap_or_default().base_name();
                 let enc = if name.starts_with("Symbol") { "" } else { " /Encoding /WinAnsiEncoding" };
                 objects.push((*id, format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name}{enc} >>").into_bytes()));
+            }
+        }
+        {
+            let set = embed::lock(&self.fonts);
+            for slot in set.used().collect::<Vec<_>>() {
+                // A subset that fails here was checked when the font was loaded; its text then
+                // draws with no font resource rather than with wrong glyphs.
+                let Some(objs) = set.objects(slot, next) else { continue };
+                let _ = write!(font_dict, "/E{} {} 0 R ", slot + 1, next);
+                next += objs.len() as u32;
+                objects.extend(objs);
             }
         }
         for page in &mut self.pages {
@@ -678,19 +1013,46 @@ impl PdfDoc {
             o.extend_from_slice(b"endstream");
             objects.push((content_id, o));
             let xo = if xobjects.is_empty() { String::new() } else { format!(" /XObject << {xobjects}>>") };
+            let mut link_refs = String::new();
+            for link in std::mem::take(&mut page.links) {
+                if matches!(&link.target, LinkTarget::Page { index, .. } if *index >= page_count) {
+                    continue;
+                }
+                let id = next;
+                next += 1;
+                let _ = write!(link_refs, "{id} 0 R ");
+                annotations.push((id, link));
+            }
+            let annots = if link_refs.is_empty() { String::new() } else { format!(" /Annots [{link_refs}]") };
             objects.push((
                 page_id,
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /ProcSet [/PDF /Text /ImageB /ImageC] /Font << {}>>{} >> /Contents {} 0 R >>",
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /ProcSet [/PDF /Text /ImageB /ImageC] /Font << {}>>{} >> /Contents {} 0 R{} >>",
                     n(page.width),
                     n(page.height),
                     font_dict,
                     xo,
-                    content_id
+                    content_id,
+                    annots
                 )
                 .into_bytes(),
             ));
             kids.push(page_id);
+        }
+        for (id, link) in annotations {
+            let [x0, y0, x1, y1] = link.rect;
+            let action = match link.target {
+                LinkTarget::Uri(uri) => format!("/A << /S /URI /URI {} >>", pdf_uri_string(&uri)),
+                LinkTarget::Page { index, x, y } => {
+                    let Some(&page_id) = kids.get(index) else { continue };
+                    let height = self.pages.get(index).map_or(0.0, |p| p.height);
+                    format!("/Dest [{page_id} 0 R /XYZ {} {} null]", n(x), n(height - y))
+                }
+            };
+            objects.push((
+                id,
+                format!("<< /Type /Annot /Subtype /Link /Rect [{} {} {} {}] /Border [0 0 0] {action} >>", n(x0), n(y0), n(x1), n(y1)).into_bytes(),
+            ));
         }
         objects.push((1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()));
         let kids_s: Vec<String> = kids.iter().map(|k| format!("{k} 0 R")).collect();

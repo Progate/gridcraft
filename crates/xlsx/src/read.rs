@@ -1,9 +1,12 @@
 //! Reading the workbook part and everything hanging off it.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gridcraft_core::{DateSystem, RangeRef};
-use gridcraft_model::{CalcMode, CellPicture, DefinedName, Sheet, Style, StyleId, StyleTable, Visibility, Workbook};
+use gridcraft_model::{
+    CalcMode, CellPicture, DefinedName, PhoneticString, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
+};
 
 use crate::package::{Package, Rel};
 use crate::styles::{StylesIn, read_styles};
@@ -15,6 +18,8 @@ pub struct Ctx<'a> {
     pub pkg: Package<'a>,
     pub report: ReadReport,
     pub sst: Vec<Arc<str>>,
+    /// Phonetic (furigana) data of the shared strings, one entry per base text.
+    pub phonetics: Vec<PhoneticString>,
     /// Cell format index → model style.
     pub xf_map: Vec<StyleId>,
     pub dxfs: Vec<Style>,
@@ -30,11 +35,59 @@ pub struct Ctx<'a> {
     pub cell_pictures: Vec<Option<Arc<CellPicture>>>,
     /// x14 conditional-format ids of the current sheet's data bars, with the index of the rule in `cond_formats`.
     pub cf_ext_ids: Vec<(String, usize)>,
+    /// Cells of the worksheet being read whose formulas lack dynamic-array metadata (legacy
+    /// formulas, evaluated with implicit intersection), collected per sheet.
+    pub legacy_formulas: Vec<gridcraft_core::CellRef>,
+    /// Bytes charged so far for shared formulas expanded into dependent cells (see
+    /// [`crate::sheet_read::MAX_SHARED_FORMULA_BYTES`]).
+    pub shared_formula_bytes: u64,
+    /// Whether GridCraft calculates a function, when the caller says: cell formulas wrapped by
+    /// Google Sheets' export are then read as the formula inside (see [`crate::read_xlsx_with`]).
+    pub known_function: Option<&'a dyn Fn(&str) -> bool>,
+    /// The code of the workbook's Python cells, from its Python part.
+    pub python: crate::python_part::ScriptsIn,
+    /// The workbook's slicer caches.
+    pub slicer_caches: Vec<crate::slicer::CacheIn>,
+    /// Slicer frames of the worksheet being read: name and anchor, from its drawing.
+    pub slicer_frames: Vec<(String, gridcraft_model::Anchor)>,
+    /// PivotTable slicers read, to connect once every sheet's PivotTables are: (slicer id, the
+    /// `sheetId` of the PivotTable's sheet, the PivotTable's name).
+    pub pivot_slicers: Vec<(u32, u32, String)>,
+    /// Tables of the worksheet being read: file id, model index and `tableColumn` ids.
+    pub table_file_ids: Vec<(u32, usize, Vec<u32>)>,
 }
 
 impl Ctx<'_> {
     pub fn warn(&mut self, m: impl Into<String>) {
         self.report.warn(m);
+    }
+    /// Stores the phonetic data read from `xl/sharedStrings.xml`.
+    ///
+    /// One entry per base text: the writer rebuilds the shared string table from the values the
+    /// sheets use and holds each text once (the format's `uniqueCount`), so only one reading can be
+    /// written per text. A later `<si>` with a text that is already there is dropped — with a
+    /// warning when its data differs, so nothing is lost silently.
+    pub fn keep_phonetics(&mut self, list: Vec<PhoneticString>) {
+        let mut kept: Vec<PhoneticString> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut conflicts = 0usize;
+        for p in list {
+            match index.get(p.text.as_str()) {
+                Some(&i) => {
+                    if kept.get(i).is_some_and(|k| *k != p) {
+                        conflicts += 1;
+                    }
+                }
+                None => {
+                    index.insert(p.text.clone(), kept.len());
+                    kept.push(p);
+                }
+            }
+        }
+        if conflicts > 0 {
+            self.warn(format!("shared strings: {conflicts} phonetic readings were dropped because another <si> with the same text already had one"));
+        }
+        self.phonetics = kept;
     }
     /// A fresh id for a chart, picture, shape or table.
     pub fn next_object_id(&mut self) -> u32 {
@@ -66,66 +119,65 @@ pub fn find_rel<'r>(rels: &'r [Rel], kind: &str) -> Option<&'r Rel> {
     rels.iter().find(|r| r.kind == kind)
 }
 
-pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
-    let pkg = Package::open(bytes)?;
-    let mut cx = Ctx {
-        pkg,
-        report: ReadReport::default(),
-        sst: vec![],
-        xf_map: vec![],
-        dxfs: vec![],
-        palette: crate::tables::INDEXED.to_vec(),
-        date_system: DateSystem::D1900,
-        styles: StyleTable::default(),
-        persons: Default::default(),
-        next_id: 1,
-        num_fmts: Default::default(),
-        cell_pictures: vec![],
-        cf_ext_ids: vec![],
-    };
-    let root_rels = cx.pkg.rels("")?;
-    let wb_part = find_rel(&root_rels, "officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "xl/workbook.xml".into());
-    let wb_xml = match cx.pkg.read_xml(&wb_part)? {
-        Some(x) => x,
-        None => {
-            if cx.pkg.has("xl/workbook.xml") && wb_part != "xl/workbook.xml" {
-                cx.pkg.read_xml("xl/workbook.xml")?.ok_or_else(|| IoError::Format("no workbook part".into()))?
-            } else if cx.pkg.has("content.xml") {
-                return Err(IoError::Format("this is an OpenDocument file, not XLSX".into()));
-            } else {
-                return Err(IoError::Format("no workbook part".into()));
+fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError> {
+    // Shared strings, streamed item by item. Phonetic (furigana) runs are kept next to the text
+    // they annotate, so an open + save does not delete them.
+    if let Some(r) = find_rel(wb_rels, "sharedStrings").cloned() {
+        match cx.pkg.read(&r.target)? {
+            Some(b) => {
+                let mut sst = Vec::new();
+                let mut phonetics = Vec::new();
+                let mut dropped = 0usize;
+                let res = xml::parse_streaming(&b, &["si"], &mut |si| {
+                    let text = xml::rich_text(&si);
+                    let raw = si.kids("rPh").count();
+                    let (runs, props) = xml::phonetic_data(&si, &text);
+                    dropped += raw.saturating_sub(runs.len());
+                    if !runs.is_empty() || props.is_some() {
+                        phonetics.push(PhoneticString { text: text.clone(), runs, props });
+                    }
+                    sst.push(Arc::from(text));
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    cx.warn(format!("shared strings are damaged ({e}); kept {} strings", sst.len()));
+                }
+                if dropped > 0 {
+                    cx.warn(format!("shared strings: {dropped} phonetic runs were dropped (bad sb/eb or no reading)"));
+                }
+                cx.sst = sst;
+                cx.keep_phonetics(phonetics);
             }
+            None => cx.warn(format!("missing part {}", r.target)),
         }
-    };
-    if wb_xml.name != "workbook" {
-        return Err(IoError::Format(format!("unexpected root element <{}> in workbook part", wb_xml.name)));
     }
-    let wb_rels = cx.pkg.rels(&wb_part)?;
-    let mut kept = crate::passthrough::KeptReader::new(&mut cx);
-    cx.cell_pictures = match crate::richdata::read(&mut cx, &wb_rels) {
-        Ok(pictures) => pictures,
-        Err(error) => {
-            cx.warn(format!("cell-picture data could not be read ({error}); scalar fallbacks were retained"));
-            vec![]
-        }
-    };
-    let mut wb = Workbook::new();
-    wb.sheets.clear();
 
-    // Styles and theme. Cell checkboxes live in the feature property bags, which styles refer to.
+    Ok(())
+}
+
+fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) -> Result<(), IoError> {
+    // Theme, then styles: a font's link to the theme's body font is read against it.
+    if let Some(r) = find_rel(wb_rels, "theme").cloned()
+        && let Some(x) = cx.optional_xml(&r.target)?
+    {
+        wb.theme = crate::theme::read_theme(&x);
+    }
+    // Cell checkboxes live in the feature property bags, which styles refer to.
     let mut checkboxes = Vec::new();
-    if let Some(r) = find_rel(&wb_rels, "FeaturePropertyBag").cloned()
+    if let Some(r) = find_rel(wb_rels, "FeaturePropertyBag").cloned()
         && let Some(x) = cx.optional_xml(&r.target)?
     {
         checkboxes = crate::feature_bags::checkbox_complements(&x);
     }
-    if let Some(r) = find_rel(&wb_rels, "styles").cloned() {
+    if let Some(r) = find_rel(wb_rels, "styles").cloned() {
         if let Some(x) = cx.optional_xml(&r.target)? {
-            let StylesIn { xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes);
+            let StylesIn { xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
             cx.num_fmts = num_fmts;
-            // Cell format 0 is the Normal style: its font is what every unformatted cell shows.
+            // Cell format 0 is the Normal cell format: everything on it (font, number format,
+            // fill, borders, alignment, protection) is what a cell without its own format shows
+            // (#1013).
             if let Some(normal) = xfs.first() {
-                cx.styles = StyleTable::with_default(Style { font: normal.font.clone(), ..Style::default() });
+                cx.styles = StyleTable::with_default(normal.clone());
             }
             cx.xf_map = xfs.into_iter().enumerate().map(|(i, s)| if i == 0 { StyleId::DEFAULT } else { cx.styles.intern(s) }).collect();
             cx.dxfs = dxfs;
@@ -135,47 +187,44 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     } else {
         cx.warn("no styles part");
     }
-    if let Some(r) = find_rel(&wb_rels, "theme").cloned()
-        && let Some(x) = cx.optional_xml(&r.target)?
-    {
-        wb.theme = crate::theme::read_theme(&x);
-    }
-    // Shared strings, streamed item by item.
-    if let Some(r) = find_rel(&wb_rels, "sharedStrings").cloned() {
-        match cx.pkg.read(&r.target)? {
-            Some(b) => {
-                let mut sst = Vec::new();
-                let res = xml::parse_streaming(&b, &["si"], &mut |si| {
-                    sst.push(Arc::from(xml::rich_text(&si)));
-                    Ok(())
-                });
-                if let Err(e) = res {
-                    cx.warn(format!("shared strings are damaged ({e}); kept {} strings", sst.len()));
-                }
-                cx.sst = sst;
-            }
-            None => cx.warn(format!("missing part {}", r.target)),
-        }
-    }
+    Ok(())
+}
 
-    if let Some(r) = find_rel(&wb_rels, "person").cloned()
-        && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
-    {
-        for p in x.kids("person") {
-            if let (Some(id), Some(n)) = (p.attr("id"), p.attr("displayName")) {
-                cx.persons.insert(id.to_string(), n.to_string());
+/// Read the workbook XML selected by the package's root relationships.
+fn workbook_xml(pkg: &mut Package<'_>, part: &str) -> Result<El, IoError> {
+    let xml = match pkg.read_xml(part)? {
+        Some(xml) => xml,
+        None => {
+            if pkg.has("xl/workbook.xml") && part != "xl/workbook.xml" {
+                pkg.read_xml("xl/workbook.xml")?.ok_or_else(|| IoError::Format("no workbook part".into()))?
+            } else if pkg.has("content.xml") {
+                return Err(IoError::Format("this is an OpenDocument file, not XLSX".into()));
+            } else {
+                return Err(IoError::Format("no workbook part".into()));
             }
         }
+    };
+    if xml.name != "workbook" {
+        return Err(IoError::Format(format!("unexpected root element <{}> in workbook part", xml.name)));
     }
+    Ok(xml)
+}
 
-    // Workbook properties.
-    if let Some(p) = wb_xml.child("workbookPr")
-        && p.flag("date1904", false)
-    {
-        cx.date_system = DateSystem::D1904;
+/// Read workbook-level settings before processing the individual sheets.
+fn read_workbook_properties(cx: &mut Ctx<'_>, wb: &mut Workbook, xml: &El) {
+    if let Some(p) = xml.child("workbookPr") {
+        if p.flag("date1904", false) {
+            cx.date_system = DateSystem::D1904;
+        }
+        wb.remove_personal_info = p.flag("filterPrivacy", false);
+        wb.show_objects = match p.attr("showObjects") {
+            Some("none") => ShowObjects::None,
+            Some("placeholders") => ShowObjects::Placeholders,
+            _ => ShowObjects::All,
+        };
     }
     wb.date_system = cx.date_system;
-    if let Some(c) = wb_xml.child("calcPr") {
+    if let Some(c) = xml.child("calcPr") {
         wb.calc.mode = match c.attr("calcMode") {
             Some("manual") => CalcMode::Manual,
             Some("autoNoTable") => CalcMode::AutomaticExceptTables,
@@ -189,17 +238,118 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             wb.calc.set_max_change(d);
         }
         wb.calc.precision_as_displayed = !c.flag("fullPrecision", true);
+        wb.calc.r1c1 = c.attr("refMode") == Some("R1C1");
+        wb.calc.full_calc_on_load = c.flag("fullCalcOnLoad", false);
     }
-    if let Some(p) = wb_xml.child("workbookProtection") {
+    if let Some(f) = xml.child("fileSharing") {
+        wb.read_only_recommended = f.flag("readOnlyRecommended", false);
+        wb.modify_password = match f.attr("reservationPassword") {
+            Some(h) => u16::from_str_radix(h.trim(), 16).ok().map(gridcraft_model::PasswordHash::Legacy),
+            None => crate::sheet_read::read_password(f, ""),
+        };
+        wb.reservation_user = f.attr("userName").unwrap_or("").to_string();
+    }
+    if let Some(p) = xml.child("workbookProtection") {
         wb.protected_structure = p.flag("lockStructure", false);
         wb.structure_password = if wb.protected_structure { crate::sheet_read::read_password(p, "workbook") } else { None };
     }
-    let active_tab = wb_xml.path(&["bookViews", "workbookView"]).and_then(|v| v.attr_u32("activeTab")).unwrap_or(0) as usize;
+}
+
+/// The single window modelled by GridCraft: prefer the first visible window,
+/// including the format's default visibility, and otherwise retain the first one.
+fn selected_workbook_view(workbook: &El) -> Option<&El> {
+    let views = workbook.child("bookViews")?;
+    views.kids("workbookView").find(|view| view.attr("visibility").unwrap_or("visible") == "visible").or_else(|| views.child("workbookView"))
+}
+
+pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(Workbook, ReadReport), IoError> {
+    let functions = opts.functions;
+    let known_function = opts.known_function;
+    let pkg = Package::open(bytes)?;
+    let mut cx = Ctx {
+        pkg,
+        report: ReadReport::default(),
+        sst: vec![],
+        phonetics: vec![],
+        xf_map: vec![],
+        dxfs: vec![],
+        palette: crate::tables::INDEXED.to_vec(),
+        date_system: DateSystem::D1900,
+        styles: StyleTable::default(),
+        persons: Default::default(),
+        next_id: 1,
+        num_fmts: Default::default(),
+        cell_pictures: vec![],
+        cf_ext_ids: vec![],
+        legacy_formulas: vec![],
+        shared_formula_bytes: 0,
+        known_function,
+        python: Default::default(),
+        slicer_caches: vec![],
+        slicer_frames: vec![],
+        pivot_slicers: vec![],
+        table_file_ids: vec![],
+    };
+    let root_rels = cx.pkg.rels("")?;
+    let wb_part = find_rel(&root_rels, "officeDocument").map(|r| r.target.clone()).unwrap_or_else(|| "xl/workbook.xml".into());
+    let wb_xml = workbook_xml(&mut cx.pkg, &wb_part)?;
+    let wb_rels = cx.pkg.rels(&wb_part)?;
+    let mut kept = crate::passthrough::KeptReader::new(&mut cx);
+    cx.cell_pictures = match crate::richdata::read(&mut cx, &wb_rels) {
+        Ok(pictures) => pictures,
+        Err(error) => {
+            cx.warn(format!("cell-picture data could not be read ({error}); scalar fallbacks were retained"));
+            vec![]
+        }
+    };
+    // The code of Python cells, which their formulas name by index.
+    cx.python = crate::python_part::read(&mut cx, &wb_rels)?;
+    let mut wb = Workbook::new();
+    wb.sheets.clear();
+
+    read_workbook_styles(&mut cx, &mut wb, &wb_rels)?;
+    read_shared_strings(&mut cx, &wb_rels)?;
+
+    if let Some(r) = find_rel(&wb_rels, "person").cloned()
+        && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
+    {
+        for p in x.kids("person") {
+            if let (Some(id), Some(n)) = (p.attr("id"), p.attr("displayName")) {
+                cx.persons.insert(id.to_string(), n.to_string());
+            }
+        }
+    }
+
+    read_workbook_properties(&mut cx, &mut wb, &wb_xml);
+    let view_el = selected_workbook_view(&wb_xml);
+    let active_tab = view_el.and_then(|v| v.attr_u32("activeTab")).unwrap_or(0) as usize;
+    if let Some(v) = view_el {
+        // The window's display settings (Excel's "Display options for this workbook").
+        // Absent attributes take the format's defaults, which is also what a workbook
+        // without a <workbookView> gets.
+        wb.view = WorkbookView {
+            show_sheet_tabs: v.flag("showSheetTabs", true),
+            show_horizontal_scroll: v.flag("showHorizontalScroll", true),
+            show_vertical_scroll: v.flag("showVerticalScroll", true),
+            tab_ratio: v.attr_u32("tabRatio").unwrap_or(600).min(WorkbookView::MAX_TAB_RATIO),
+        };
+    }
 
     // Sheets. `file_to_model[i]` maps the i-th <sheet> to a model sheet index.
     let mut file_to_model: Vec<Option<usize>> = vec![];
+    // Legacy formula cells per model sheet, rewritten once names and tables are known.
+    let mut legacy_formulas: Vec<(usize, Vec<gridcraft_core::CellRef>)> = vec![];
     let mut pivot_caches = crate::pivot::CachesIn::new(&wb_xml, &wb_rels);
+    for rel in wb_rels.iter().filter(|r| r.kind == "slicerCache") {
+        match cx.optional_xml(&rel.target) {
+            Ok(Some(x)) => cx.slicer_caches.extend(crate::slicer::read_cache(&x)),
+            Ok(None) => {}
+            Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
+            Err(e) => cx.warn(format!("slicer cache {} could not be read: {e}", rel.target)),
+        }
+    }
     let sheet_els: Vec<El> = wb_xml.child("sheets").map(|s| s.kids("sheet").cloned().collect()).unwrap_or_default();
+    let mut names = SheetNames::default();
     for (i, se) in sheet_els.iter().enumerate() {
         let name = se.attr("name").unwrap_or("").to_string();
         let rel = se.attr("id").and_then(|id| wb_rels.iter().find(|r| r.id == id)).cloned();
@@ -209,8 +359,16 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             continue;
         };
         if rel.kind == "chartsheet" {
-            // Kept as it is and written back in place (see `passthrough`); nothing to model.
-            file_to_model.push(None);
+            // A chart sheet whose chart GridCraft reads becomes a model chart sheet; any other is
+            // kept as it is and written back in place (see `passthrough`).
+            match modelled_chart_sheet(&mut cx, &rel.target, se, &mut names, i)? {
+                Some(sheet) => {
+                    legacy_formulas.push((wb.sheets.len(), vec![]));
+                    file_to_model.push(Some(wb.sheets.len()));
+                    wb.sheets.push(Arc::new(sheet));
+                }
+                None => file_to_model.push(None),
+            }
             continue;
         }
         if rel.kind != "worksheet" {
@@ -218,21 +376,25 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             file_to_model.push(None);
             continue;
         }
-        let name = unique_name(&wb, &name, i);
-        let mut sheet = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
+        let name = names.unique(&name, i);
+        cx.legacy_formulas.clear();
+        let (mut sheet, read_controls) = match crate::sheet_read::read_sheet(&mut cx, &rel.target, &name) {
             Ok(s) => s,
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => {
                 cx.warn(format!("sheet \"{name}\" could not be read: {e}"));
-                Sheet::new(name.clone())
+                cx.legacy_formulas.clear();
+                (Sheet::new(name.clone()), Default::default())
             }
         };
+        legacy_formulas.push((wb.sheets.len(), std::mem::take(&mut cx.legacy_formulas)));
         match crate::pivot::read_pivots(&mut cx, &mut pivot_caches, &rel.target, &name) {
             Ok(p) => sheet.pivots = p,
             Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
             Err(e) => cx.warn(format!("PivotTables on sheet \"{name}\" could not be read: {e}")),
         }
-        sheet.preserved = kept.sheet(&mut cx, &rel.target, &name);
+        sheet.preserved = kept.sheet(&mut cx, &rel.target, &name, &read_controls);
+        sheet.file_id = se.attr_u32("sheetId").unwrap_or(0);
         sheet.visibility = match se.attr("state") {
             Some("hidden") => Visibility::Hidden,
             Some("veryHidden") => Visibility::VeryHidden,
@@ -245,13 +407,18 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         cx.warn("the workbook has no worksheets; added an empty sheet");
         wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
     }
-    wb.active_sheet = file_to_model.get(active_tab).copied().flatten().unwrap_or(0);
+    wb.set_active_sheet(file_to_model.get(active_tab).copied().flatten().unwrap_or(0));
+    connect_pivot_slicers(&mut cx, &mut wb);
 
     // Defined names. Chartex parts refer to their data through hidden `_xlchart.*` names.
     let mut chart_names: Vec<(String, String)> = vec![];
     if let Some(dn) = wb_xml.child("definedNames") {
         for d in dn.kids("definedName") {
             let Some(name) = d.attr("name") else { continue };
+            // A slicer cache's #N/A name is written again with the slicer (or goes with it).
+            if cx.slicer_caches.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+                continue;
+            }
             let scope = match d.attr_u32("localSheetId") {
                 Some(i) => match file_to_model.get(i as usize).copied().flatten() {
                     Some(m) => Some(m),
@@ -265,7 +432,7 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
                 continue;
             }
             if lname.starts_with("_xlchart.") {
-                chart_names.push((lname, crate::fmla::from_file(text)));
+                chart_names.push((lname, crate::fmla::from_file(&crate::chart::chart_ref_from_file(text))));
                 continue;
             }
             if lname == "_xlnm.print_area" || lname == "_xlnm.print_titles" {
@@ -319,6 +486,7 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
         wb.props.author = get("creator");
         wb.props.keywords = get("keywords");
         wb.props.description = get("description");
+        wb.props.content_status = get("contentStatus");
     }
     if let Some(r) = find_rel(&root_rels, "extended-properties").cloned()
         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
@@ -331,7 +499,7 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
     if let Some(r) = find_rel(&wb_rels, "vbaProject").cloned() {
         match cx.pkg.read(&r.target) {
             Ok(Some(data)) => {
-                wb.vba_project = Some(data);
+                wb.vba_project = Some(data.into());
                 cx.warn("macros (VBA project) were kept but not executed");
             }
             Ok(None) => cx.warn("macros (VBA project) reference a missing part and were dropped"),
@@ -339,22 +507,64 @@ pub fn read_xlsx(bytes: &[u8]) -> Result<(Workbook, ReadReport), IoError> {
             Err(e) => cx.warn(format!("macros (VBA project) could not be read and were dropped: {e}")),
         }
     }
+    // Links to other workbooks are modelled (their cached values and file) when they are all
+    // workbook links; otherwise they are kept as they were.
+    if let Some(links) = crate::links::read(&mut cx, &wb_part, &wb_xml) {
+        wb.external_links = links;
+        kept.model_external_links();
+    }
     wb.preserved = kept.workbook(&mut cx, &wb_part, &wb_xml, &file_to_model);
+    crate::links::name_books(&mut wb);
+    if let Some(w) = cx.python.warning() {
+        cx.warn(w);
+    }
     // Calls of LAMBDA names are spelled like the names (the parser upper-cases them).
     wb.apply_name_call_case();
+    // Legacy formulas read as dynamic-array formulas with Excel's implicit `@`.
+    crate::array_formula::apply_legacy(&mut wb, legacy_formulas, functions);
     wb.styles = cx.styles;
+    wb.phonetics = cx.phonetics;
     Ok((wb, cx.report))
 }
 
-pub(crate) fn unique_name(wb: &Workbook, name: &str, i: usize) -> String {
-    let mut base: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
-    if base.trim().is_empty() {
-        base = format!("Sheet{}", i + 1);
+/// The sheet names an import has assigned so far, for repairing repeated ones.
+#[derive(Default)]
+pub(crate) struct SheetNames {
+    /// Assigned names, ASCII-lowercased.
+    taken: HashSet<String>,
+    /// For each lowercased stem, the next suffix to try: a file full of repeated names would
+    /// otherwise retry every occupied suffix for every sheet.
+    next: HashMap<String, u64>,
+}
+
+impl SheetNames {
+    pub(crate) fn of(wb: &Workbook) -> Self {
+        SheetNames { taken: wb.sheets.iter().map(|s| s.name.to_ascii_lowercase()).collect(), next: HashMap::new() }
     }
-    if wb.sheet_index(&base).is_none() {
-        return base;
+
+    /// A valid name for the i-th sheet, unique among the names assigned so far, which it joins.
+    pub(crate) fn unique(&mut self, name: &str, i: usize) -> String {
+        let mut base: String = name.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
+        if base.trim().is_empty() {
+            base = format!("Sheet{}", i + 1);
+        }
+        let name = if self.taken.contains(&base.to_ascii_lowercase()) {
+            let stem: String = base.chars().take(25).collect();
+            let next = self.next.entry(stem.to_ascii_lowercase()).or_insert(2);
+            let found = (*next..).find(|n| !self.taken.contains(&format!("{stem} ({n})").to_ascii_lowercase()));
+            match found {
+                Some(n) => {
+                    *next = n + 1;
+                    format!("{stem} ({n})")
+                }
+                None => base,
+            }
+        } else {
+            base
+        };
+        self.taken.insert(name.to_ascii_lowercase());
+        name
     }
-    (2..).map(|n| format!("{} ({n})", base.chars().take(25).collect::<String>())).find(|n| wb.sheet_index(n).is_none()).unwrap_or(base)
 }
 
 /// Strips a sheet qualifier (`'My Sheet'!$A$1` → `$A$1`).
@@ -371,7 +581,10 @@ pub fn parse_print_area(text: &str) -> Option<RangeRef> {
     RangeRef::parse(&r)
 }
 
-pub fn parse_print_titles(text: &str) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+/// A print-titles span: the first and last row (or column) repeated on each page.
+type TitleSpan = Option<(u32, u32)>;
+
+pub fn parse_print_titles(text: &str) -> (TitleSpan, TitleSpan) {
     let mut rows = None;
     let mut cols = None;
     for part in text.split(',') {
@@ -388,4 +601,89 @@ pub fn parse_print_titles(text: &str) -> (Option<(u32, u32)>, Option<(u32, u32)>
         }
     }
     (rows, cols)
+}
+
+/// The `<sheet>` entry `se` of a chart sheet as a model chart sheet, with its unique name, file
+/// id and visibility; `None` when it is to be kept as it is (see [`read_chart_sheet`]).
+fn modelled_chart_sheet(cx: &mut Ctx<'_>, part: &str, se: &El, names: &mut SheetNames, i: usize) -> Result<Option<Sheet>, IoError> {
+    let name = se.attr("name").unwrap_or("");
+    let mut sheet = match read_chart_sheet(cx, part, name) {
+        Ok(Some(sheet)) => sheet,
+        Err(IoError::TooLarge(m)) => return Err(IoError::TooLarge(m)),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    sheet.name = names.unique(name, i);
+    sheet.file_id = se.attr_u32("sheetId").unwrap_or(0);
+    sheet.visibility = match se.attr("state") {
+        Some("hidden") => Visibility::Hidden,
+        Some("veryHidden") => Visibility::VeryHidden,
+        _ => Visibility::Visible,
+    };
+    Ok(Some(sheet))
+}
+
+/// A chart sheet as a model chart sheet: the first chart of its drawing. `None` (and none of the
+/// warnings reading it gave) when it holds no chart GridCraft reads, so that it is kept instead.
+fn read_chart_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<Option<Sheet>, IoError> {
+    let warned = cx.report.warnings.len();
+    let Some(x) = cx.optional_xml(part)? else { return Ok(None) };
+    let rels = cx.pkg.rels(part)?;
+    let Some(rel) = x.child("drawing").and_then(|d| d.attr("id")).and_then(|id| rels.iter().find(|r| r.id == id)) else { return Ok(None) };
+    let target = rel.target.clone();
+    let mut sheet = Sheet::new(name);
+    crate::drawing::read_drawing(cx, &target, &mut sheet)?;
+    if sheet.charts.is_empty() {
+        cx.report.warnings.truncate(warned);
+        return Ok(None);
+    }
+    sheet.charts.truncate(1);
+    sheet.images.clear();
+    sheet.shapes.clear();
+    sheet.slicers.clear();
+    cx.slicer_frames.clear();
+    sheet.chart_sheet = true;
+    Ok(Some(sheet))
+}
+
+/// Connects the PivotTable slicers read to their PivotTables (by the PivotTable's sheet id and
+/// name); a slicer whose PivotTable wasn't read is dropped with a warning.
+fn connect_pivot_slicers(cx: &mut Ctx<'_>, wb: &mut Workbook) {
+    let pending = std::mem::take(&mut cx.pivot_slicers);
+    if pending.is_empty() {
+        return;
+    }
+    let ids: Vec<(u32, u32)> = pending
+        .iter()
+        .map(|(slicer, tab, name)| {
+            let pid = wb
+                .sheets
+                .iter()
+                .filter(|sh| sh.file_id == *tab)
+                .flat_map(|sh| sh.pivots.iter())
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+                .map_or(0, |p| p.id);
+            (*slicer, pid)
+        })
+        .collect();
+    for sh in wb.sheets.iter_mut() {
+        if !sh.slicers.iter().any(|s| ids.iter().any(|(id, _)| *id == s.id)) {
+            continue;
+        }
+        let sh = std::sync::Arc::make_mut(sh);
+        let mut dropped = Vec::new();
+        sh.slicers.retain_mut(|s| match ids.iter().find(|(id, _)| *id == s.id) {
+            Some((_, 0)) => {
+                dropped.push(s.caption.clone());
+                false
+            }
+            Some((_, pid)) => {
+                s.pivot = Some(*pid);
+                true
+            }
+            None => true,
+        });
+        for d in dropped {
+            cx.warn(format!("slicer \"{d}\" filters a PivotTable that wasn't read; it was skipped"));
+        }
+    }
 }

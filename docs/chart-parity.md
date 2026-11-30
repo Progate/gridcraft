@@ -1,13 +1,15 @@
 # Chart parity
 
-> **Last reviewed:** 2026-10-11 · **Last updated:** 2026-10-12 · **Change:** trivial (chart sheets are kept on save, still not editable (#727); previously minor: trendlines: model, XLSX round-trip, drawing, Add Chart Element) · **Target:** Microsoft Excel (Microsoft 365), Excel for Mac 16.113.4
+> **Last reviewed:** 2026-10-18 · **Last updated:** 2026-11-14 · **Change:** minor (Insert ▸ Charts menus and Insert Chart as Excel 365's; PivotChart field buttons and Create PivotChart; earlier: data label positions and Data Callout as Excel's Add Chart Element ▸ Data Labels; earlier: combo charts: per-series type and secondary axis from the UI and commands; Alt Text for charts and pictures; earlier: chart-data-table keys pass the series index to the shared combo plot-kind rule, restoring compilation after #1150; earlier: doughnut charts: every series is a concentric ring, the first series innermost; hole size and first slice angle kept; rotated slices cover their own sweep; legend names categories; earlier: charts resize from eight handles, chart data tables, legend keys and borders, native XLSX round-trip and print/PDF; earlier: selected chart source outlines stay beneath floating objects) · **Target:** Microsoft Excel (Microsoft 365), Excel for Mac 16.113.4
 
 Excel's chart types and chart elements against GridCraft. Part of
 [target-app-parity.md](target-app-parity.md). **Breadth ~50%, ready ~30%, 40–60 h** (estimated).
 
 Sources: `crates/model/src/features.rs` (`ChartKind`, `Chart`, `Series`), `crates/chart/src`
-(layout and rendering), `crates/xlsx/src/chart.rs` (DrawingML chart parts), merged PRs #62 and #116,
-open PRs #158, #161, and issue #190.
+(layout and rendering), `crates/xlsx/src/chart.rs` (DrawingML chart parts), merged PRs #62, #116,
+#158 and #161, and issue #190. Behaviour checked against Microsoft's
+[Pareto](https://support.microsoft.com/en-us/excel/create-a-pareto-chart) and
+[pie/doughnut](https://support.microsoft.com/en-us/excel/add-a-pie-chart) support pages.
 
 ## Chart types
 
@@ -16,47 +18,67 @@ open PRs #158, #161, and issue #190.
 | Column | clustered, stacked, 100% stacked, 3-D clustered/stacked/100%, 3-D column | 3 of 7 | no 3-D |
 | Bar | clustered, stacked, 100%, 3-D ×3 | 3 of 6 | no 3-D |
 | Line | line, stacked, 100% stacked, with markers ×3, 3-D line | 3 of 7 (line, with markers, stacked) | no 100% stacked; smoothed lines landed (#62) |
-| Pie | pie, 3-D pie, pie of pie, bar of pie, doughnut | 2 of 5 (pie, doughnut) | no exploded, pie of pie, bar of pie |
-| Area | area, stacked, 100%, 3-D ×3 | 2 of 6 | no 100%, no 3-D |
+| Pie | pie, 3-D pie, pie of pie, bar of pie, doughnut | 2 of 5 (pie, doughnut) | no exploded, pie of pie, bar of pie; doughnut draws every series as a concentric ring, first series innermost; its legend names categories, matching Excel's default vary-by-category colours |
+| Area | area, stacked, 100%, 3-D ×3 | 3 of 6 | no 3-D; 100% stacked drawn as shares of each category's total and kept as `percentStacked` in XLSX |
 | X Y (scatter) | markers, smooth lines (±markers), straight lines (±markers) | 2 of 5 | no smooth lines |
 | Bubble | bubble, 3-D bubble | 1 of 2 | |
-| Stock | high-low-close, open-high-low-close, volume-HLC, volume-OHLC | 1 kind | combo/stock lose their kind in XLSX (PR #158) |
+| Stock | high-low-close, open-high-low-close, volume-HLC, volume-OHLC | 1 kind | |
 | Surface | 3-D surface, wireframe, contour, wireframe contour | 0 of 4 | |
 | Radar | radar, with markers, filled | 1 of 3 | |
-| Treemap, Sunburst | 1 each | 2 of 2 | lose their kind in XLSX (PR #161) |
+| Treemap, Sunburst | 1 each | 2 of 2 | |
 | Histogram, Pareto | 2 | 1 of 2 | no Pareto |
-| Box & Whisker | 1 | 1 of 1 | loses its kind in XLSX (PR #161) |
+| Box & Whisker | 1 | 1 of 1 | exclusive (default) and inclusive quartiles per series; XLSX round-trip; `chart.set {quartiles}` changes all series |
 | Waterfall, Funnel | 2 | 2 of 2 | lose their kind in XLSX (PR #161) |
+| Box & Whisker | 1 | 1 of 1 | |
+| Waterfall, Funnel | 2 | 2 of 2 | |
 | Filled map | 1 | 0 | needs geographic boundary data (licensing decision) |
-| Combo | custom combinations, secondary axis | yes (line on secondary axis) | |
-| **Total** | ~60 subtypes | **25 (~42%)** | usage-weighted breadth higher (~65%): column, bar, line, pie and scatter dominate |
+| Combo | custom combinations, secondary axis | yes: Change Chart Type ▸ Combo… sets each series to a column, line or area type and its Secondary Axis box (`chart.changeType {combo}`) | |
+| **Total** | ~60 subtypes | **26 (~43%)** | usage-weighted breadth higher (~65%): column, bar, line, pie and scatter dominate |
 
 ## Chart elements and formatting
 
 | Element | Excel | GridCraft |
 |---|---|---|
-| Move and resize the chart object | yes | yes (corner handle, Format Chart Area Size fields) |
+| Move and resize the chart object | yes | yes (eight handles, each moving only its own edges; Format Chart Area Size fields) (#190) |
+| Selected chart source-data outline | visible on uncovered cells, beneath floating objects | painted above cells and below charts, shapes, pictures and slicers; retains pane clipping and right-to-left cell geometry (#2861) |
 | Chart title, axis titles | text, linked to cells, full formatting | text only |
 | Legend | position, overlay, formatting, per-entry delete | position only |
-| Data labels | value, category, series, percentage, from cells, callouts, position | one on/off flag |
+| Data labels | value, category, series, percentage, from cells, callouts, position | value, category, series, percentage; position per chart type as Excel's Data Labels menu (Center, Inside End, Inside Base, Outside End; Left/Right/Above/Below on lines and scatter; Best Fit on pies), saved as `c:dLblPos`; Data Callout boxes (`c15:spPr`); from cells missing |
 | Gridlines | major/minor per axis, formatting | one on/off flag |
 | Axis options | min/max/units, log scale, reverse order, crossing point, display units, date axis, number format | **missing** (auto only) |
-| Secondary axis | any series | line series in combo charts |
+| Multi-level category axis (a category range two or more columns wide beside the values: year beside month) | the outer levels grouped under the labels with separators | read (`multiLvlStrRef`), drawn (rows under the labels; columns beside them in bar charts; up to three outer levels), written back with Excel's level caches |
+| Doughnut hole size, first slice angle | 10–90% hole (Excel default 75%), 0–359° first slice | Format Chart pane sliders; read from and written to `c:holeSize` / `c:firstSliceAng`; documents saved before the setting existed keep their old 50% hole |
+| Secondary axis | any series | column, line and area series (Combo dialog; Format Chart pane Plot Series On; `chart.formatSelection {secondary}`); written as Excel does (own plot group, axes 3/4, right value axis crossing at max, hidden category axis) and read back |
+| Alt Text | title, description, mark as decorative | charts and pictures: Alt Text dialog (Chart Design, Review, right-click View Alt Text…), Format Chart pane; `object.altText`; `xdr:cNvPr` `title`/`descr` and `adec:decorative` round-trip |
 | Trendlines | linear, exponential, logarithmic, polynomial, power, moving average, equation and R² | all six types, several per series, name, forward/backward forecast, set intercept, equation and R² label, line colour/width/dash; read, written and drawn on 2-D column, bar, line, area, scatter and bubble series; `chart.addElement` `trendline` adds/removes them. No Format Trendline pane, label position/number format not kept |
 | Error bars | fixed, %, standard deviation/error, custom | **missing** |
 | Up/down bars, high-low lines, drop lines, series lines | yes | **missing** |
-| Data table under the chart | yes | **missing** |
+| Data table under the chart | yes | yes for column, bar, line, area and compatible combo charts: live formatted values, blank cells, grouped category headers, optional legend keys, horizontal/vertical borders and outline; native `c:dTable` XLSX round-trip; shared UI/print/PDF rendering |
 | Per-series / per-point fill, line, marker, effects | Format pane for every element | series colour only; Format Chart pane covers chart-level options |
 | Chart styles and colour palettes | ~16 styles × colour sets | style number stored, own palettes |
 | Chart sheets | yes | **kept, not editable**: not shown, and written back unchanged in their place on save (#727); left out when a sheet they plot is deleted or renamed. No F11 / Move Chart > New sheet |
 | Chart templates (`.crtx`) | yes | **missing** |
-| Recommended Charts | yes | dialog with recommendations from the data's shape (own heuristic) and an All Charts list, live previews (#215) |
+| Recommended Charts, Insert Chart | yes | Insert ▸ Charts laid out as Excel 365's (Column or Bar, Line or Area, Pie or Doughnut, Hierarchy, Statistic, Scatter or Bubble, Waterfall/Funnel/Stock/Surface/Radar, Combo with its three presets and Create Custom Combo Chart, More … Charts, the group's launcher); Insert Chart with Recommended Charts (own heuristic) and All Charts by Excel's categories, Combo with a chart type and Secondary Axis per series, live previews (#215). Not offered: Map, Surface, Pareto, 3-D and the scatter/radar/stock variants GridCraft can't draw |
 | Switch Row/Column, Select Data | yes | yes (Switch on charts read from files landed in #116) |
 | Recommended Charts | yes | partial (Insert ▸ Recommended) |
 | Switch Row/Column, Select Data | yes | yes (Switch on charts read from files landed in #116); Select Data dialog: data range, remove series, Horizontal (Category) Axis Labels (#287). No series add/edit or hidden/empty cell options |
 | Sparklines (line, column, win/loss, markers, axis) | yes | line, column, win/loss |
-| PivotCharts | yes | Insert ▸ PivotChart (`insert.pivotChart`): bound to a PivotTable's report, rebuilt on refresh and layout changes, `c:pivotSource` round trip; no field buttons, innermost category level only |
+| PivotCharts | yes | PivotChart opens Insert Chart (All Charts, PivotChart kinds only) in a PivotTable and Create PivotChart elsewhere (`insert.pivotChart {source, destination}` makes the PivotTable and an empty PivotChart); bound to the report, rebuilt on refresh and layout changes (a combo keeps its per-series types), `c:pivotSource` round trip; field buttons drawn on the chart (report filters top left, values, axis bottom left, legend above the legend) open the PivotTable's ▼ menu; PivotChart Analyze ▸ Field Buttons per kind and Hide All (`chart.fieldButtons`), saved as `c14:pivotOptions`. No Expand/Collapse Entire Field buttons; innermost category level only |
 | Animation on data change | yes (Windows) | no |
+
+Data tables are controlled by `chart.addElement {element: "dataTable", on: true,
+ dataTableKeys: true}` or `chart.set {dataTable: true}`. `chart.set` also accepts
+`dataTableKeys`, `dataTableHorizontalBorder`, `dataTableVerticalBorder` and `dataTableOutline`.
+Changing to an unsupported chart kind removes the table (Undo restores it). The chart legend
+is independent. Bar charts keep their vertical category axis; other supported charts use the
+table headers instead of repeating category-axis labels. Individual labels and values that
+exceed a cell's width are shortened with an ellipsis. Tables are bounded to 128 categories,
+32 series and half the available chart height; if they cannot fit, a “Data table needs more
+space” notice replaces the table. Enlarge the chart or reduce its source range. Table-specific
+font/fill styling and exact Excel layout fidelity are not implemented; Excel-side verification
+has not been performed.
+
+Format reference: [Microsoft's DrawingML data table documentation](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.charts.datatable?view=openxml-3.0.1).
 
 ## XLSX round-trip
 
@@ -66,20 +88,38 @@ extensions) is lost when GridCraft saves a workbook it opened. That is the main 
 **~30% ready**: a user who opens an Excel workbook with charts and saves it gets simpler charts
 back.
 
+Series data, categories and names may refer to defined names, as dynamic (OFFSET) ranges do:
+Excel writes a workbook-scoped name as `[0]!Name` in `<c:f>`. GridCraft reads it as the bare
+name and writes it back with `[0]!`; a sheet-scoped name is written `Sheet!Name`. Excel needs the
+qualifier: with a bare name in `<c:f>` it draws the whole chart blank, without a repair prompt
+(observed in Excel for Windows, Microsoft 365). External books (`[1]Sheet1!…`) are kept as they
+are (#1686). Such series get no `numCache`/`strCache` on save (#1690).
+
 ## Work (40–60 h)
 
-1. Kinds survive XLSX round-trip (merge PRs #158, #161): 2–4 h. Chart resizing (#190): 1–2 h.
-2. Preserve unmodelled chart XML on round-trip (keep the original part, patch only edited fields): 6–10 h.
-3. Axis options, label options, gridlines per axis, legend formatting: 10–15 h.
-4. Error bars; Format Trendline pane (trendlines landed): 4–6 h.
-5. Per-element Format pane parity, smoothed lines, exploded pie, pie/bar of pie, 100% variants: 8–12 h.
-6. 3-D column/bar/pie/area, surface and contour, Pareto: 8–12 h.
-7. Chart sheets, templates, PivotChart field buttons and multi-level categories: 6–10 h. Filled map: owner decision on boundary data.
+1. Preserve unmodelled chart XML on round-trip (keep the original part, patch only edited fields): 6–10 h.
+2. Axis options, label options, gridlines per axis, legend formatting: 10–15 h.
+3. Error bars; Format Trendline pane (trendlines landed): 4–6 h.
+4. Per-element Format pane parity, smoothed lines, exploded pie, pie/bar of pie, 100% variants: 8–12 h.
+5. 3-D column/bar/pie/area, surface and contour, Pareto: 8–12 h.
+6. Chart sheets, templates and PivotChart field buttons: 5–8 h. Filled map: owner decision on boundary data.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-12 | minor | Combo charts: per-series column/line/area type and secondary axis from the Combo dialog, the Format Chart pane and commands; combo plot groups per type and axis in Excel's order, the secondary group found by the axis crossing at max on reading. Alt Text (title, description, decorative) for charts and pictures. No readiness score change. |
+| 2026-11-07 | minor | Chart-data-table keys use the shared plot-kind helper with their series index after #1150. A focused regression checks the first combo series uses a column key and later series use line keys. No readiness score change. |
+| 2026-11-02 | minor | Charts move and resize from eight handles, each moving only its own edges (#190); resizing leaves the work list (1–2 h, within the 40–60 h rounding) |
+| 2026-11-01 | minor | Chart data tables for column, bar, line, area and compatible combo charts: command/UI controls, formatted source values, blanks, grouped category headers, legend keys, independent borders, shared print/PDF rendering and native c:dTable import/export. Dense tables show a space notice; no readiness score change. |
+| 2026-10-29 | minor | Selected charts highlight their source cells beneath floating objects, so the blue outline no longer crosses the chart; uncovered source cells remain highlighted (#2861) |
+| 2026-10-24 | minor | 100% Stacked Area: inserted from the ribbon and All Charts, drawn as shares of each category's total, read and written as `percentStacked` |
+| 2026-10-18 | trivial | Stale notes: stock/combo, treemap/sunburst, box and waterfall kinds survive XLSX round-trip (PRs #158, #161) |
+| 2026-11-14 | minor | Insert ▸ Charts as Excel 365's menus, Insert Chart's All Charts categories and Combo rows; PivotChart opens Insert Chart or Create PivotChart; PivotChart field buttons on the chart and Field Buttons (`c14:pivotOptions`) |
+| 2026-10-18 | minor | Doughnut charts: every series is a ring (first series innermost), hole size and first slice angle modelled, editable and round-tripped; rotated slices split at 12 o'clock without overlap; legend names categories like Excel's default (#1823) |
+| 2026-10-16 | trivial | Series that refer to defined names (`[0]!Name`, `Sheet!Name`) resolve instead of showing `#NAME?`, and are saved qualified, as Excel needs (#1686) |
+| 2026-10-16 | minor | Box & whisker quartiles default to exclusive, honor each series on draw and XLSX round-trip; `chart.set {quartiles}` changes the method (#1453) |
+| 2026-10-13 | minor | Multi-level category axes: read, drawn (outer levels under or beside the labels), written back with level caches |
 | 2026-10-12 | trivial | chart sheets are kept on save, still not editable (#727) |
 | 2026-10-11 | minor | Trendlines: all six types modelled, round-tripped through `c:trendline`, drawn with forecast and equation/R² labels; `chart.addElement` `trendline` |
 | 2026-10-11 | minor | PivotCharts (`insert.pivotChart`) |

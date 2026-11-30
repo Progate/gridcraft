@@ -42,30 +42,88 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
     (49, "@"),
 ];
 
+/// The East Asian built-in date and time formats (27–36, 50–58) as Japanese Excel defines them.
+/// Japanese Excel writes these ids with no `numFmt` element (`11/10` typed is 56, `m"月"d"日"`),
+/// so a file from Japan reads them as dates rather than General. The first id for each code is
+/// the one written ([`builtin_id_ja`]): the ones Japanese Excel gives typed entries.
+const BUILTIN_FORMATS_JA: [(u32, &str); 19] = [
+    (31, "yyyy\"年\"m\"月\"d\"日\""),
+    (56, "m\"月\"d\"日\""),
+    (55, "yyyy\"年\"m\"月\""),
+    (57, "[$-411]ge.m.d"),
+    (58, "[$-411]ggge\"年\"m\"月\"d\"日\""),
+    (32, "h\"時\"mm\"分\""),
+    (33, "h\"時\"mm\"分\"ss\"秒\""),
+    (27, "[$-411]ge.m.d"),
+    (28, "[$-411]ggge\"年\"m\"月\"d\"日\""),
+    (29, "[$-411]ggge\"年\"m\"月\"d\"日\""),
+    (30, "m/d/yy"),
+    (34, "yyyy\"年\"m\"月\""),
+    (35, "m\"月\"d\"日\""),
+    (36, "[$-411]ge.m.d"),
+    (50, "[$-411]ge.m.d"),
+    (51, "[$-411]ggge\"年\"m\"月\"d\"日\""),
+    (52, "yyyy\"年\"m\"月\""),
+    (53, "m\"月\"d\"日\""),
+    (54, "[$-411]ggge\"年\"m\"月\"d\"日\""),
+];
+
+/// Japanese Excel's own currency (5–8) and accounting (41–44) built-ins, in yen. Japanese Excel
+/// writes them under these ids with a `numFmt` element holding the code, since a reader in
+/// another locale has its own codes for the ids.
+const BUILTIN_CURRENCY_JA: [(u32, &str); 8] = [
+    (5, "\"¥\"#,##0;\"¥\"\\-#,##0"),
+    (6, "\"¥\"#,##0;[Red]\"¥\"\\-#,##0"),
+    (7, "\"¥\"#,##0.00;\"¥\"\\-#,##0.00"),
+    (8, "\"¥\"#,##0.00;[Red]\"¥\"\\-#,##0.00"),
+    (41, "_ * #,##0_ ;_ * \\-#,##0_ ;_ * \"-\"_ ;_ @_ "),
+    (42, "_ \"¥\"* #,##0_ ;_ \"¥\"* \\-#,##0_ ;_ \"¥\"* \"-\"_ ;_ @_ "),
+    (43, "_ * #,##0.00_ ;_ * \\-#,##0.00_ ;_ * \"-\"??_ ;_ @_ "),
+    (44, "_ \"¥\"* #,##0.00_ ;_ \"¥\"* \\-#,##0.00_ ;_ \"¥\"* \"-\"??_ ;_ @_ "),
+];
+
+/// Id Japanese Excel writes (with its `numFmt` element) for one of its yen currency or
+/// accounting built-ins.
+pub fn builtin_currency_id_ja(code: &str) -> Option<u32> {
+    BUILTIN_CURRENCY_JA.iter().find(|(_, c)| *c == code).map(|(i, _)| *i)
+}
+
+/// Whether `code` is one of Excel's built-in number formats (en-US or Japanese), which Format
+/// Cells' Custom list always offers and can't delete.
+pub fn is_builtin_number_format(code: &str) -> bool {
+    BUILTIN_FORMATS.iter().chain(&BUILTIN_FORMATS_JA).chain(&BUILTIN_CURRENCY_JA).any(|(_, c)| *c == code)
+}
+
 pub fn builtin_format(id: u32) -> Option<&'static str> {
     BUILTIN_FORMATS.iter().find(|(i, _)| *i == id).map(|(_, c)| *c)
 }
 
-/// Id to write for a format code when it is a locale-independent built-in (currency formats 5–8
-/// are written as custom formats because their meaning depends on the reader's locale).
-pub fn builtin_id(code: &str) -> Option<u32> {
-    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !(5..=8).contains(i)).map(|(i, _)| *i)
+/// A built-in format as read from a file: the en-US table, then the Japanese date formats
+/// 27–36 and 50–58.
+pub fn builtin_format_read(id: u32) -> Option<&'static str> {
+    builtin_format(id).or_else(|| BUILTIN_FORMATS_JA.iter().find(|(i, _)| *i == id).map(|(_, c)| *c))
 }
 
-/// The 64-entry legacy palette (`indexed` colours), RRGGBB.
-pub const INDEXED: [u32; 64] = [
-    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, // 0-7
-    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, // 8-15
-    0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080, // 16-23
-    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, // 24-31
-    0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF, // 32-39
-    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, // 40-47
-    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696, // 48-55
-    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333, // 56-63
-];
+/// Id Japanese Excel writes for one of its built-in date and time codes, with no `numFmt`
+/// element. Only used when the workbook is in the Japanese region: elsewhere these codes are
+/// written as custom formats, which every reader understands.
+pub fn builtin_id_ja(code: &str) -> Option<u32> {
+    BUILTIN_FORMATS_JA.iter().find(|(_, c)| *c == code).map(|(i, _)| *i)
+}
 
-/// Paper sizes (`pageSetup paperSize`) we name.
-const PAPERS: [(u32, &str); 14] = [
+/// Id to write for a format code when it is a locale-independent built-in. The currency formats
+/// 5–8 and the accounting formats with a currency, 42 and 44, are written as custom formats because
+/// their meaning depends on the reader's locale.
+pub fn builtin_id(code: &str) -> Option<u32> {
+    BUILTIN_FORMATS.iter().find(|(i, c)| *c == code && !matches!(i, 5..=8 | 42 | 44)).map(|(i, _)| *i)
+}
+
+pub use gridcraft_core::color::INDEXED;
+
+/// Paper sizes (`pageSetup paperSize`) we name. ID 12/13 are the JIS B4/B5 that
+/// `pageLayout.pageSetup` calls `B4`/`B5`; 42 is ISO B4, and 43–88 are the Japanese postcards,
+/// envelopes and B6. The engine's `known_paper` uses the same names and sizes.
+const PAPERS: [(u32, &str); 23] = [
     (1, "Letter"),
     (3, "Tabloid"),
     (4, "Ledger"),
@@ -80,14 +138,40 @@ const PAPERS: [(u32, &str); 14] = [
     (20, "Envelope #10"),
     (27, "Envelope DL"),
     (34, "Envelope B5"),
+    (42, "B4 (ISO)"),
+    (43, "Japanese Postcard"),
+    (69, "Japanese Double Postcard"),
+    (70, "A6"),
+    (71, "Japanese Envelope Kaku #2"),
+    (72, "Japanese Envelope Kaku #3"),
+    (73, "Japanese Envelope #3"),
+    (74, "Japanese Envelope #4"),
+    (88, "B6"),
 ];
 
 pub fn paper_name(id: u32) -> Option<&'static str> {
     PAPERS.iter().find(|(i, _)| *i == id).map(|(_, n)| *n)
 }
 
+/// The file ID for a paper name. Spelling is loose like `known_paper`'s — spaces, hyphens,
+/// underscores and parentheses don't matter, and the JIS/ISO and Japanese-envelope spellings the
+/// page-setup commands take are folded onto the name in [`PAPERS`].
 pub fn paper_id(name: &str) -> Option<u32> {
-    PAPERS.iter().find(|(_, n)| n.eq_ignore_ascii_case(name.trim())).map(|(i, _)| *i)
+    let norm = |s: &str| s.trim().to_ascii_lowercase().replace([' ', '-', '_', '(', ')'], "");
+    let normalized = norm(name);
+    let alias = match normalized.as_str() {
+        "b4jis" => "b4",
+        "b5jis" => "b5",
+        "b6jis" => "b6",
+        "postcard" => "japanesepostcard",
+        "doublepostcard" => "japanesedoublepostcard",
+        "chou#3" => "japaneseenvelope#3",
+        "chou#4" => "japaneseenvelope#4",
+        "kaku#2" => "japaneseenvelopekaku#2",
+        "kaku#3" => "japaneseenvelopekaku#3",
+        other => other,
+    };
+    PAPERS.iter().find(|(_, n)| norm(n) == alias).map(|(i, _)| *i)
 }
 
 /// Functions introduced after Excel 2007 that files store with the `_xlfn.` prefix. Entries with
@@ -132,6 +216,7 @@ const FUTURE_FUNCTIONS: &[&str] = &[
     "CSCH",
     "DAYS",
     "DECIMAL",
+    "DETECTLANGUAGE",
     "DROP",
     "ENCODEURL",
     "ERF.PRECISE",
@@ -224,6 +309,7 @@ const FUTURE_FUNCTIONS: &[&str] = &[
     "SORTBY",
     "STDEV.P",
     "STDEV.S",
+    "STOCKHISTORY",
     "SWITCH",
     "T.DIST",
     "T.DIST.2T",
@@ -238,6 +324,7 @@ const FUTURE_FUNCTIONS: &[&str] = &[
     "TEXTSPLIT",
     "TOCOL",
     "TOROW",
+    "TRANSLATE",
     "TRIMRANGE",
     "UNICHAR",
     "UNICODE",
@@ -327,17 +414,76 @@ mod tests {
     }
 
     #[test]
+    fn builtin_format_ids() {
+        // The one table of built-in formats (gridcraft-numfmt has none: file formats do not depend on it).
+        assert_eq!((0..=60).filter(|&id| builtin_format(id).is_some()).count(), 36);
+        assert_eq!(builtin_format(0), Some("General"));
+        assert_eq!(builtin_format(22), Some("m/d/yyyy h:mm"));
+        assert_eq!(builtin_format(49), Some("@"));
+        // 23-36 are locale formats, above 49 is custom.
+        assert_eq!((23..=36).find_map(builtin_format), None);
+        assert_eq!(builtin_format(50), None);
+        // Writing: an exact (case-sensitive) code gives its id, except the locale-dependent currency and accounting formats 5-8, 42 and 44.
+        assert_eq!(builtin_id("General"), Some(0));
+        assert_eq!(builtin_id("GENERAL"), None);
+        assert_eq!(builtin_id("[H]:MM:SS"), None);
+        assert_eq!(builtin_id("[h]:mm:ss"), Some(46));
+        assert_eq!(builtin_id("#,##0.00_);(#,##0.00)"), None);
+        // Japanese: read every East Asian date id, write the ones Japanese Excel gives typed entries.
+        assert!((27..=36).chain(50..=58).all(|id| builtin_format_read(id).is_some()));
+        assert_eq!(builtin_format_read(14), Some("m/d/yyyy"));
+        assert_eq!(builtin_format_read(56), Some("m\"月\"d\"日\""));
+        assert_eq!(builtin_id_ja("m\"月\"d\"日\""), Some(56));
+        assert_eq!(builtin_id_ja("yyyy\"年\"m\"月\"d\"日\""), Some(31));
+        assert_eq!(builtin_id_ja("[$-411]ggge\"年\"m\"月\"d\"日\""), Some(58));
+        assert_eq!(builtin_id_ja("m/d/yyyy"), None);
+        for id in 0..=60 {
+            let Some(code) = builtin_format(id) else { continue };
+            let expected = if matches!(id, 5..=8 | 42 | 44) { None } else { Some(id) };
+            assert_eq!(builtin_id(code), expected, "id {id}");
+        }
+    }
+
+    #[test]
     fn functions() {
         assert_eq!(file_function_name("xlookup").as_deref(), Some("_xlfn.XLOOKUP"));
         assert_eq!(file_function_name("forecast.ets.confint").as_deref(), Some("_xlfn.FORECAST.ETS.CONFINT"));
         assert_eq!(file_function_name("FILTER").as_deref(), Some("_xlfn._xlws.FILTER"));
         assert_eq!(file_function_name("PERCENTOF").as_deref(), Some("_xlfn.PERCENTOF"));
         assert_eq!(file_function_name("TRIMRANGE").as_deref(), Some("_xlfn.TRIMRANGE"));
+        assert_eq!(file_function_name("stockhistory").as_deref(), Some("_xlfn.STOCKHISTORY"));
+        assert_eq!(file_function_name("TRANSLATE").as_deref(), Some("_xlfn.TRANSLATE"));
+        assert_eq!(file_function_name("DETECTLANGUAGE").as_deref(), Some("_xlfn.DETECTLANGUAGE"));
+        assert_eq!(file_function_name("NETWORKDAYS.INTL").as_deref(), Some("_xlfn.NETWORKDAYS.INTL"));
+        assert_eq!(file_function_name("WORKDAY.INTL").as_deref(), Some("_xlfn.WORKDAY.INTL"));
+        // Excel 16.0 build 20527 saves COPILOT as plain `COPILOT(...)` (it does not know the name yet).
+        assert_eq!(file_function_name("COPILOT"), None);
         assert_eq!(file_function_name("SUM"), None);
         assert_eq!(builtin_format(14), Some("m/d/yyyy"));
         assert_eq!(builtin_id("0.00%"), Some(10));
         assert_eq!(builtin_id(builtin_format(5).unwrap()), None);
         assert_eq!(paper_name(9), Some("A4"));
         assert_eq!(paper_id("a4"), Some(9));
+        // 12/13 are the JIS B4/B5 Japanese Excel uses; 42 is ISO B4.
+        assert_eq!(paper_name(12), Some("B4"));
+        assert_eq!(paper_id("b5"), Some(13));
+        assert_eq!(paper_id("B5 (JIS)"), Some(13));
+        assert_eq!(paper_id("B4 (ISO)"), Some(42));
+        // The Japanese papers page setup names.
+        assert_eq!(paper_name(43), Some("Japanese Postcard"));
+        assert_eq!(paper_name(88), Some("B6"));
+        for (name, id) in [
+            ("Japanese Postcard", 43),
+            ("japanese double postcard", 69),
+            ("A6", 70),
+            ("Japanese Envelope Kaku #2", 71),
+            ("kaku #3", 72),
+            ("Japanese Envelope #3", 73),
+            ("chou #4", 74),
+            ("B6 (JIS)", 88),
+        ] {
+            assert_eq!(paper_id(name), Some(id), "{name}");
+        }
+        assert_eq!(paper_id("Napkin"), None);
     }
 }

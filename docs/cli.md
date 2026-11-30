@@ -24,7 +24,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 |---|---|
 | `info <file> [--json]` | `gridcraft-cli info book.xlsx` — sheets, used ranges, cell counts, tables, charts, names. |
 | `convert <in> <out> [--sheet NAME]` | `gridcraft-cli convert book.xlsx data.csv --sheet Sales` — output format from the extension: `.xlsx`, `.csv`, `.tsv`, `.json`, `.html`. |
-| `eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]` | `gridcraft-cli eval '=PMT(5%/12,360,-300000)'`; `gridcraft-cli eval '=SUM(B2:B9)' --in book.xlsx` |
+| `eval <formula> [--in FILE] [--sheet S] [--cell A1] [--json]` | `gridcraft-cli eval '=PMT(5%/12,360,-300000)'`; `gridcraft-cli eval '=SUM(B2:B9)' --in book.xlsx` — formulas in English with `,` between arguments. A formula that couldn't be entered in a cell (it doesn't parse, or a function gets the wrong number of arguments) is an error saying why; an unknown function is `#NAME?`, as in Excel. |
 | `cat <file> [--range R] [--sheet S] [--formulas] [--csv]` | `gridcraft-cli cat book.xlsx --range A1:F20` — aligned table of displayed values. |
 | `check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]` | `gridcraft-cli check corpus/` — calc oracle and XLSX round-trip fidelity, see below. |
 | `run …` | see below |
@@ -37,7 +37,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 ## `run`
 
 ```sh
-gridcraft-cli run [--in FILE | --sample budget|sales|grades] \
+gridcraft-cli run [--in FILE | --sample budget|sales|grades] [--locale TAG] \
     [--cmd 'id={json}']... [--script steps.jsonl] \
     [--out FILE] [--print RANGE|used] [--sheet S] [--csv] [--formulas] [--quiet]
 ```
@@ -56,6 +56,13 @@ gridcraft-cli run --in book.xlsx \
   --cmd 'edit.fillDown={"range":"D2:D20"}' \
   --out book.xlsx --print A1:D5
 ```
+
+`--locale ja-JP` sets the regional format (`app.region.set`) before the steps run, as the Japanese interface does in
+the app and the browser build (`LANG=ja_JP.UTF-8`): typed entry reads `2026/11/10`, `11/10`, `2026年11月10日`,
+`令和8年11月10日`, `9時30分`, `午後9:30`, full-width digits (`３８０`), `￥1,280` and `＝ＳＵＭ（Ａ１：Ａ３）` as Japanese Excel
+does, built-in date formats 14 and 22 show as `yyyy/m/d`, Currency, Accounting and Comma Style are in yen, and PivotTables
+and subtotals are captioned 行ラベル, 総計, `合計 / 売上`, `東 集計`. A saved workbook keeps Japanese Excel's built-in date
+ids (`m"月"d"日"` is `numFmtId="56"`). The default is `en-US`.
 
 Command ids and parameters: `gridcraft-cli commands`.
 
@@ -102,7 +109,11 @@ sheet's rules in priority order, priority numbers aside), `validations`, `charts
 `hyperlinks`, `pivots`. `#SPILL!`/`#CALC!` compare equal to `#VALUE!` and `#CIRC!` to 0, as
 that's what the file format stores.
 
-Files that fail to open are reported with GridCraft's error and don't stop the run. Exit code: 0 when every file
+Files that fail to open are reported with GridCraft's error and don't stop the run. Unreadable directories,
+directory-entry/metadata errors, and subtrees or files omitted by the depth (32) and file (100,000) limits appear
+as failed path reports too, in both human and JSON output. Intentional hidden/lock-file exclusions remain ignored.
+JSON `totals.files` includes failed discovery paths; `totals.opened` counts only workbooks that opened successfully.
+An empty scan fails with a diagnostic. Exit code: 0 when at least one file was checked, discovery was complete, and every file
 opened with no mismatch and no round-trip difference, 1 otherwise, 2 on a usage error. `--max-report` caps the
 examples listed per file and category (counts are always complete).
 

@@ -28,8 +28,10 @@ fn literal_category_with_separators_survives_save() {
             color: None,
             secondary: false,
             kind: None,
+            quartiles: Default::default(),
             smooth: false,
             trendlines: Vec::new(),
+            subtotals: Vec::new(),
         })
         .collect();
     s.charts.push(Chart {
@@ -40,13 +42,24 @@ fn literal_category_with_separators_survives_save() {
         series,
         legend: LegendPos::Bottom,
         data_labels: false,
+        data_table: None,
         gridlines: true,
         style: 2,
+        hole_size: 75,
+        first_slice_angle: 0,
         x_title: None,
         y_title: None,
         source: None,
         by_rows: false,
         pivot: None,
+        alt_text: Default::default(),
+        label_parts: Default::default(),
+        auto_title: false,
+        title_overlay: false,
+        chart_style: None,
+        y2_title: None,
+        bins: None,
+        pivot_buttons: Default::default(),
     });
     wb.sheets = vec![Arc::new(s)];
     let bytes = write_xlsx(&wb).unwrap();
