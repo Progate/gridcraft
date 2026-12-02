@@ -37,6 +37,9 @@ pub fn external_refs(e: &Expr) -> Vec<(String, RangeRef)> {
 }
 
 /// Whether formula text may read another workbook (a cheap test before parsing).
+/// A link to refresh: its index among the workbook's links (none for a new one), the link, and the ranges wanted from it.
+type LinkWork = (Option<usize>, ExternalLink, Vec<(String, RangeRef)>);
+
 fn may_link(text: &str) -> bool {
     text.contains('[') && text.contains(']') && text.contains('!')
 }
@@ -153,8 +156,7 @@ fn updated(s: &Session, uid: u64, wb: &Workbook, which: Which) -> (Vec<ExternalL
             },
         }
     }
-    let mut work: Vec<(Option<usize>, ExternalLink, Vec<(String, RangeRef)>)> =
-        used.into_iter().filter_map(|(i, w)| wb.external_links.get(i).map(|l| (Some(i), l.clone(), w))).collect();
+    let mut work: Vec<LinkWork> = used.into_iter().filter_map(|(i, w)| wb.external_links.get(i).map(|l| (Some(i), l.clone(), w))).collect();
     work.extend(extra.into_iter().map(|(l, w)| (None, l, w)));
     let mut budget = MAX_CACHED_CELLS;
     let mut statuses = Vec::with_capacity(work.len());

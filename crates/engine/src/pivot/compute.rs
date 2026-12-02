@@ -523,7 +523,7 @@ fn index_value(raw: Value, lookup: &ValueLookup<'_>, context: &ShowContext<'_>) 
     let at = |row: &[u32], col: &[u32]| lookup.get(row, col, context.value_index);
     let parts = [at(&[], &[]), at(context.row_path, &[]), at(&[], context.col_path)];
     if let Some(Value::Error(error)) = parts.iter().flatten().find(|value| matches!(value, Value::Error(_))) {
-        return Value::Error(error.clone());
+        return Value::Error(*error);
     }
     match parts.map(|part| number(&part)) {
         [Some(grand), Some(row), Some(col)] if row * col != 0.0 => Value::number(me * grand / (row * col)),
@@ -622,6 +622,7 @@ fn data_columns(specs: &[ColSpec], has_column_fields: bool, on_rows: bool, value
     Ok(columns)
 }
 
+#[allow(clippy::cognitive_complexity)] // Builds the PivotTable grid in Excel's order (filters, headers, body, totals) in one place.
 pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut probe: Option<&mut Probe>) -> Result<Output, String> {
     let fmt_of = |c: usize| src.formats.get(c).cloned().unwrap_or_else(|| "General".into());
     // The table's language (`PivotTable::lang`, else the region; see `is_ja`), so a table made

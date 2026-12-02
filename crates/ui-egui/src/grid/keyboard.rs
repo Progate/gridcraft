@@ -3,6 +3,7 @@ use super::menus::is_checkbox;
 use super::{CellRef, Drag, Sheet, SheetApp, json};
 
 /// Grid keyboard handling when no text field has focus.
+#[allow(clippy::cognitive_complexity)] // Excel's grid keys in one place, one branch per key.
 pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
     // Focus left on an editor that no longer exists goes back to the grid.
     let stale = [

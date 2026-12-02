@@ -161,6 +161,7 @@ pub fn build_params(d: &Dialog) -> Json {
 }
 
 /// Takes and draws the active dialog, dispatches its body by name, consumes picture-inbox results, runs OK/confirm commands, handles Esc/close and restores the back-dialog stack.
+#[allow(clippy::cognitive_complexity)] // One dispatch over every dialog by name; each arm is a single call.
 pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
     let Some(mut d) = app.dialog.take() else { return };
     let home = app.ui_window();

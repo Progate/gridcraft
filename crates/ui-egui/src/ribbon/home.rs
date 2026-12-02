@@ -868,7 +868,7 @@ mod color_scale_tests {
             "Red" => "#F8696B",
             "Blue" => "#5A8AC6",
             "White" => "#FCFCFF",
-            _ => unreachable!("{name}"),
+            _ => panic!("{name}"),
         };
         for (label, stops) in COLOR_SCALES {
             let names: Vec<&str> = label.trim_end_matches(" Color Scale").split(" - ").collect();

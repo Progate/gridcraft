@@ -1064,8 +1064,8 @@ fn the_windows_cancel_with_an_unsavable_draft_closes_the_dialog_and_says_why() {
     assert_eq!(draft_text(&h).as_deref(), Some("Picked note"), "the draft is kept");
     assert_eq!(selection(&h).0, 2, "the selection stays where it is");
     let wb = &h.state().session.active().unwrap().wb;
-    for sheet in 0..3 {
-        assert!(wb.sheets[sheet].value(CellRef::parse("H1").unwrap()).is_empty(), "nothing ran on sheet {sheet}");
+    for (sheet, sh) in wb.sheets.iter().enumerate().take(3) {
+        assert!(sh.value(CellRef::parse("H1").unwrap()).is_empty(), "nothing ran on sheet {sheet}");
     }
 }
 
@@ -1922,4 +1922,33 @@ fn data_table_dialog_needs_an_input_cell() {
     assert!(h.state().dialog.is_some(), "the dialog stays open");
     let message = h.state().message.as_ref().map(|m| m.1.clone()).unwrap_or_default();
     assert!(message.contains("Input cell reference is not valid"), "{message}");
+}
+
+#[test]
+fn data_table_dialog_keeps_its_boxes_when_an_input_cell_is_refused() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "B1", "input": "10"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "=B1*2"})).unwrap();
+    for (cell, v) in [("D2", "1"), ("D3", "2"), ("D4", "3")] {
+        s.execute("cell.set", json!({"cell": cell, "input": v})).unwrap();
+    }
+    s.execute("selection.set", json!({"range": "D1:E4"})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().open_dialog("dataTable", json!({}));
+    h.run_steps(4);
+    // E2 is inside the table, which Excel refuses as an input cell.
+    h.state_mut().dialog.as_mut().unwrap().values.insert("columnInput".into(), json!("E2"));
+    h.get_by_label("   OK   ").click();
+    h.run_steps(4);
+    assert!(h.state().message.is_some(), "the refused input cell is reported");
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name.as_str()), Some("dataTable"), "the dialog stays open");
+    assert_eq!(field(&h, "columnInput"), "E2", "the box keeps what was typed, to be fixed");
+    h.state_mut().message = None;
+    h.state_mut().dialog.as_mut().unwrap().values.insert("columnInput".into(), json!("B1"));
+    h.get_by_label("   OK   ").click();
+    h.run_steps(4);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let d = h.state().session.active().unwrap();
+    assert_eq!(d.wb.active().unwrap().value(CellRef::parse("E3").unwrap()).as_f64(), Some(4.0));
 }

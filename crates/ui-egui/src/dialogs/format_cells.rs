@@ -439,7 +439,7 @@ fn number_tab(
                             text = number::shown_code(codes[i], ja);
                         }
                         // Only the workbook's own codes can be deleted, as in Excel.
-                        let deletable = own.iter().any(|c| *c == code);
+                        let deletable = own.contains(&code);
                         if ui.add_enabled(deletable, egui::Button::new(lang.tr("Delete"))).clicked() {
                             delete = Some(code.clone());
                         }

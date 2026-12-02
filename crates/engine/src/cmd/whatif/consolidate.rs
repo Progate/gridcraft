@@ -82,6 +82,9 @@ const MAX_CONSOLIDATE_CELLS: u64 = 5_000_000;
 
 /// The cells a consolidated table writes: every row key meets every column key, plus a label for
 /// each key on the sides that have labels.
+/// With links: what each source puts in each (row key, column key), as (sheet index in the sources, sheet, cell).
+type Linked = HashMap<(usize, usize), Vec<(usize, usize, CellRef)>>;
+
 fn output_cells(rows: usize, cols: usize, top: bool, left: bool) -> u64 {
     let (r, c) = (rows as u64, cols as u64);
     r.saturating_mul(c).saturating_add(if top { c } else { 0 }).saturating_add(if left { r } else { 0 })
@@ -137,7 +140,7 @@ pub(super) fn consolidate(s: &mut Session, p: &Json) -> Result<Json> {
     let mut col_label: HashMap<Key, String> = HashMap::new();
     let mut aggs: HashMap<(usize, usize), Agg> = HashMap::new();
     // With links: what each source puts in each row key, as (column key, sheet, cell).
-    let mut linked: HashMap<(usize, usize), Vec<(usize, usize, CellRef)>> = HashMap::new();
+    let mut linked: Linked = HashMap::new();
     let mut total: u64 = 0;
     let index_of = |keys: &mut Vec<Key>, index: &mut HashMap<Key, usize>, k: Key| -> usize {
         *index.entry(k).or_insert_with_key(|k| {
@@ -282,7 +285,7 @@ fn write_links(
     row_label: &HashMap<Key, String>,
     col_label: &HashMap<Key, String>,
     sources: usize,
-    linked: &HashMap<(usize, usize), Vec<(usize, usize, CellRef)>>,
+    linked: &Linked,
 ) -> Result<Json> {
     const CMD: &str = "data.consolidate";
     let LinkPlan { dsi, dest, top, left, func, book, names } = plan;

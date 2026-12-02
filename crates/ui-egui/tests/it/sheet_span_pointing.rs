@@ -14,7 +14,7 @@ fn tab_at(h: &Harness, name: &str) -> Pos2 {
             Shape::Text(t) if t.galley.job.text == name => Some(t.visual_bounding_rect().center()),
             _ => None,
         })
-        .last()
+        .next_back()
         .unwrap_or_else(|| panic!("tab {name} is drawn"))
 }
 
