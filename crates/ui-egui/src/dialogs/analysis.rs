@@ -70,7 +70,10 @@ pub(super) fn data_table(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, 
         *confirm = false;
     }
     if *confirm && let Err(e) = app.run("data.dataTable", json!({"range": range, "rowInput": row, "columnInput": column})) {
+        // Excel keeps the dialog and its boxes when an input cell is refused (inside the table, on
+        // another sheet), so only the wrong box needs fixing.
         app.message = Some((d.title.clone(), crate::clean_error(&e)));
+        *confirm = false;
     }
 }
 
