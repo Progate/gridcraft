@@ -182,7 +182,10 @@ fn a_japanese_pivot_chart_names_its_table_as_japanese_excel_does() {
     let made = run(&mut s, "insert.pivotChart", json!({"source": "Sheet1!$A$1:$C$4", "rows": ["Region"], "values": ["Sales"]}));
     assert_eq!(made["pivot"], "ピボットテーブル1");
     assert!(chart_xml(&s).contains("Sheet2!ピボットテーブル1</c:name>"));
-    assert!(pivot_chart(&s).series[0].name.as_deref().is_some_and(|n| n.trim_start_matches('"').starts_with("合計 /")), "the value field is named as Japanese Excel names it");
+    assert!(
+        pivot_chart(&s).series[0].name.as_deref().is_some_and(|n| n.trim_start_matches('"').starts_with("合計 /")),
+        "the value field is named as Japanese Excel names it"
+    );
 }
 
 #[test]

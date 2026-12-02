@@ -2123,15 +2123,36 @@ pub(super) const EXTRA: &[(&str, &str)] = &[
     // Data › Solver and What-If Analysis (Excel's Japanese wording for the names; our own for the notes)
     ("Simplex LP", "シンプレックス LP"),
     ("{range} already holds data. Replace it with the model?", "{range} には既にデータが入っています。モデルで置き換えますか?"),
-    ("Solver found an optimal solution. All constraints are satisfied.", "ソルバーによって最適解が見つかりました。すべての制約条件と最適化条件を満たしています。"),
-    ("Solver converged to a locally optimal solution. All constraints are satisfied.", "ソルバーによって局所的な最適解に収束されました。すべての制約条件を満たしています。"),
+    (
+        "Solver found an optimal solution. All constraints are satisfied.",
+        "ソルバーによって最適解が見つかりました。すべての制約条件と最適化条件を満たしています。",
+    ),
+    (
+        "Solver converged to a locally optimal solution. All constraints are satisfied.",
+        "ソルバーによって局所的な最適解に収束されました。すべての制約条件を満たしています。",
+    ),
     ("Solver could not find a solution that satisfies all constraints.", "ソルバーでは、すべての制約条件を満たす解が見つかりませんでした。"),
-    ("Solver stopped when the best solution stopped improving. All constraints are satisfied.", "最良の解が改善しなくなったため、ソルバーは停止しました。すべての制約条件を満たしています。"),
-    ("The population converged. The best solution found satisfies all constraints.", "母集団が収束しました。見つかった最良の解はすべての制約条件を満たしています。"),
-    ("Solver stopped at its evaluation limit; the best solution found satisfies the constraints.", "評価の上限に達したため、ソルバーは停止しました。見つかった最良の解は制約条件を満たしています。"),
-    ("Solver stopped at its evaluation limit without finding a feasible solution.", "評価の上限に達したため、ソルバーは実行可能な解を見つけられずに停止しました。"),
+    (
+        "Solver stopped when the best solution stopped improving. All constraints are satisfied.",
+        "最良の解が改善しなくなったため、ソルバーは停止しました。すべての制約条件を満たしています。",
+    ),
+    (
+        "The population converged. The best solution found satisfies all constraints.",
+        "母集団が収束しました。見つかった最良の解はすべての制約条件を満たしています。",
+    ),
+    (
+        "Solver stopped at its evaluation limit; the best solution found satisfies the constraints.",
+        "評価の上限に達したため、ソルバーは停止しました。見つかった最良の解は制約条件を満たしています。",
+    ),
+    (
+        "Solver stopped at its evaluation limit without finding a feasible solution.",
+        "評価の上限に達したため、ソルバーは実行可能な解を見つけられずに停止しました。",
+    ),
     ("The objective can grow without limit: the problem is unbounded.", "目的セルの値が収束しません。"),
-    ("The model isn't linear in the variable cells, so Simplex LP can't solve it. Try GRG Nonlinear.", "このモデルは変数セルについて線形ではないため、シンプレックス LP では解けません。GRG 非線形を試してください。"),
+    (
+        "The model isn't linear in the variable cells, so Simplex LP can't solve it. Try GRG Nonlinear.",
+        "このモデルは変数セルについて線形ではないため、シンプレックス LP では解けません。GRG 非線形を試してください。",
+    ),
     // Data › What-If Analysis › Data Table
     ("Row input cell:", "行の代入セル:"),
     ("Column input cell:", "列の代入セル:"),
