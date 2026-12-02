@@ -356,6 +356,7 @@ impl Dialog {
     }
 
     /// Opens the named dialog with defaults from the active workbook, including a cell's stored hyperlink.
+    #[allow(clippy::cognitive_complexity)] // One match over every dialog by name; each arm builds one dialog.
     pub fn open(app: &mut SheetApp, name: &str, params: Json) -> Option<Dialog> {
         let sel = app.session.active().map(|d| d.selection.current().a1()).unwrap_or_default();
         let active = app.session.active().map(|d| d.selection.active.a1()).unwrap_or_default();
@@ -1249,6 +1250,14 @@ impl Dialog {
     }
 }
 
+/// Whether the active cell holds a date, so the Series dialog opens on the Date type.
+fn series_starts_with_date(app: &SheetApp) -> bool {
+    app.session.active().is_some_and(|d| {
+        let at = d.selection.active;
+        gridcraft_engine::fill::starts_with_date(&d.wb, d.wb.active_sheet(), RangeRef::new(at, at))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,12 +1558,4 @@ mod tests {
         assert_eq!(d.values["type"], "list");
         assert!(d.values.get("formula1").is_none());
     }
-}
-
-/// Whether the active cell holds a date, so the Series dialog opens on the Date type.
-fn series_starts_with_date(app: &SheetApp) -> bool {
-    app.session.active().is_some_and(|d| {
-        let at = d.selection.active;
-        gridcraft_engine::fill::starts_with_date(&d.wb, d.wb.active_sheet(), RangeRef::new(at, at))
-    })
 }
