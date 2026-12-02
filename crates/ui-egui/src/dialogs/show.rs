@@ -1,5 +1,5 @@
 use super::about::about;
-use super::analysis::{analysis_toolpak, cancel_solver_options, goal_seek, in_solver_options, solver, solver_results};
+use super::analysis::{analysis_toolpak, cancel_solver_options, data_table, goal_seek, in_solver_options, solver, solver_results};
 use super::charts::{combo_chart, move_chart, recommended_charts, select_data};
 use super::command_search::command_search;
 use super::cond_format_rules::manage_rules;
@@ -259,6 +259,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "consolidate" => super::consolidate::consolidate(app, ui, &mut d, &mut confirm, &mut open),
                 "subtotal" => super::subtotal::subtotal(app, ui, &mut d, &mut confirm, &mut open),
                 "goalSeek" => goal_seek(app, ui, &mut d, &mut confirm, &mut open),
+                "dataTable" => data_table(app, ui, &mut d, &mut confirm, &mut open),
                 "scenarioManager" => super::scenarios::scenario_manager(app, ui, &mut d, &mut confirm, &mut open),
                 "convertToRange" => {
                     form_fields(app, ui, &mut d);

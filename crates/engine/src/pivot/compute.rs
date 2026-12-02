@@ -789,7 +789,9 @@ pub(super) fn compute_from(wb: &Workbook, pt: &PivotTable, src: &Source, mut pro
 
     if empty {
         let r = g.push_row(RowKind::Placeholder)?;
-        g.set(r, 0, Value::text(format!("{} — choose fields", pt.name)), CellKind::Placeholder, 0, None);
+        // The placeholder is interface text in the PivotTable's language, like the captions around it.
+        let hint = if cap.japanese { "フィールドを選択" } else { "choose fields" };
+        g.set(r, 0, Value::text(format!("{} — {hint}", pt.name)), CellKind::Placeholder, 0, None);
         return Ok(Output {
             width: g.width as u32,
             grid: g.rows,
