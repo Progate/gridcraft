@@ -188,6 +188,7 @@ fn read_sheet_format(e: &El, sheet: &mut Sheet) {
 
 /// Reads the sheet part `part`, with the VML shape numbers of the form controls read into the
 /// model (pass-through keeps the other controls).
+#[allow(clippy::cognitive_complexity)] // One streaming pass over the sheet XML, one arm per element.
 pub fn read_sheet(cx: &mut Ctx<'_>, part: &str, name: &str) -> Result<(Sheet, crate::controls::ReadControls), IoError> {
     let bytes = cx.pkg.read(part)?.ok_or_else(|| IoError::Format(format!("missing part {part}")))?;
     let rels = cx.pkg.rels(part)?;

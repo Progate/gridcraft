@@ -1883,3 +1883,43 @@ fn a_click_on_the_selected_cell_picks_into_a_collapsed_box_on_another_sheet() {
     single_click(&mut h, "A1");
     assert_eq!(field(&h, "changing"), "Rates!$A$1", "a click on that sheet's selected cell is");
 }
+
+/// What-If Analysis › Data Table opens a dialog for the input cells instead of running the command
+/// without them, and OK fills the selected table with {=TABLE()}.
+#[test]
+fn data_table_dialog_fills_the_selected_table() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("cell.set", json!({"cell": "B1", "input": "10"})).unwrap();
+    s.execute("cell.set", json!({"cell": "E1", "input": "=B1*2"})).unwrap();
+    for (cell, v) in [("D2", "1"), ("D3", "2"), ("D4", "3")] {
+        s.execute("cell.set", json!({"cell": cell, "input": v})).unwrap();
+    }
+    s.execute("selection.set", json!({"range": "D1:E4"})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().open_dialog("dataTable", json!({}));
+    h.run_steps(4);
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name.as_str()), Some("dataTable"));
+    assert_eq!(field(&h, "range"), "D1:E4");
+    h.state_mut().dialog.as_mut().unwrap().values.insert("columnInput".into(), json!("B1"));
+    h.get_by_label("   OK   ").click();
+    h.run_steps(4);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let d = h.state().session.active().unwrap();
+    let sh = d.wb.active().unwrap();
+    assert_eq!(sh.value(CellRef::parse("E3").unwrap()).as_f64(), Some(4.0));
+}
+
+#[test]
+fn data_table_dialog_needs_an_input_cell() {
+    let mut s = workbook();
+    s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+    let mut h = harness(s);
+    h.state_mut().open_dialog("dataTable", json!({}));
+    h.run_steps(4);
+    h.get_by_label("   OK   ").click();
+    h.run_steps(3);
+    assert!(h.state().dialog.is_some(), "the dialog stays open");
+    let message = h.state().message.as_ref().map(|m| m.1.clone()).unwrap_or_default();
+    assert!(message.contains("Input cell reference is not valid"), "{message}");
+}

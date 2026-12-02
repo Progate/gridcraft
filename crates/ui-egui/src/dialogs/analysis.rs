@@ -40,6 +40,40 @@ pub(super) fn goal_seek(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, c
     }
 }
 
+/// Data › What-If Analysis › Data Table: the row and column input cells for the selected table.
+/// OK runs `data.dataTable` on the selection the dialog opened on; either box may stay empty, as
+/// in Excel, but not both.
+pub(super) fn data_table(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+    let lang = crate::i18n::current(ui.ctx());
+    egui::Grid::new("dt").show(ui, |ui| {
+        let l = ui.label(lang.tr("Row input cell:"));
+        ref_edit(app, ui, d, "rowInput", RefLabel::By(l.id), 200.0);
+        ui.end_row();
+        let l = ui.label(lang.tr("Column input cell:"));
+        ref_edit(app, ui, d, "columnInput", RefLabel::By(l.id), 200.0);
+        ui.end_row();
+    });
+    let get = |k: &str| d.values.get(k).and_then(Json::as_str).unwrap_or("").trim().to_string();
+    let (range, row, column) = (get("range"), get("rowInput"), get("columnInput"));
+    ok_cancel(ui, confirm, open);
+    if *confirm && home_sheet_deleted(app, d) {
+        app.message = Some((d.title.clone(), SHEET_DELETED.into()));
+        *confirm = false;
+    }
+    if *confirm && let Err(e) = end_pick(app, d) {
+        app.message = Some((d.title.clone(), crate::clean_error(&e)));
+        *confirm = false;
+    }
+    if *confirm && row.is_empty() && column.is_empty() {
+        // Excel keeps the dialog open and says the input cell reference is not valid.
+        app.message = Some((d.title.clone(), "Input cell reference is not valid.".into()));
+        *confirm = false;
+    }
+    if *confirm && let Err(e) = app.run("data.dataTable", json!({"range": range, "rowInput": row, "columnInput": column})) {
+        app.message = Some((d.title.clone(), crate::clean_error(&e)));
+    }
+}
+
 /// The fields of one Analysis ToolPak tool's form (input and options; output is drawn apart).
 fn toolpak_fields(tool: &str, values: &Map<String, Json>) -> Vec<Field> {
     use Field::*;
@@ -462,7 +496,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
     ui.horizontal(|ui| {
         ui.label(crate::i18n::current(ui.ctx()).tr("To:"));
         for (g, label) in [("max", "Max"), ("min", "Min"), ("value", "Value Of:")] {
-            if ui.radio(goal == g, label).clicked() {
+            if ui.radio(goal == g, lang.tr(label)).clicked() {
                 d.values.insert("goal".into(), json!(g));
             }
         }
@@ -505,7 +539,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
         if !matches!(op.as_str(), "int" | "bin") {
             ref_edit(app, ui, d, "newRhs", RefLabel::Named("Constraint Value"), 130.0);
         }
-        if ui.button(crate::i18n::current(ui.ctx()).tr("Add")).clicked() {
+        if ui.button(crate::i18n::current(ui.ctx()).tr("Solver|Add")).clicked() {
             let lhs = text(d, "newLhs");
             if !lhs.trim().is_empty() {
                 let rhs = if matches!(op.as_str(), "int" | "bin") { String::new() } else { format!(" {}", text(d, "newRhs").trim()) };
@@ -537,10 +571,10 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
             _ => "GRG Nonlinear",
         };
         craft_ui::ComboBox::from_id_salt("solverMethod")
-            .selected_text(label(&method))
+            .selected_text(lang.tr(label(&method)))
             .show_ui(ui, |ui| {
                 for m in ["grg", "simplex", "evolutionary"] {
-                    if ui.selectable_label(method == m, label(m)).clicked() {
+                    if ui.selectable_label(method == m, lang.tr(label(m))).clicked() {
                         d.values.insert("method".into(), json!(m));
                     }
                 }
@@ -610,7 +644,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
                                 d.values.insert(k.clone(), if k == "value" { json!(x.to_string()) } else { x.clone() });
                             }
                         }
-                        d.values.insert("modelNote".into(), json!("The model was loaded."));
+                        d.values.insert("modelNote".into(), json!(lang.tr("The model was loaded.")));
                     }
                     Err(e) => {
                         d.values.insert("modelNote".into(), json!(crate::clean_error(&e)));
@@ -629,7 +663,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
             d.values.remove("modelNote");
         } else if let Some(asked) = asked {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{asked} already holds data. Replace it with the model?"));
+                ui.label(lang.tr("{range} already holds data. Replace it with the model?").replace("{range}", &asked));
                 if ui.button(crate::i18n::current(ui.ctx()).tr("Replace")).clicked() && at_home(app, d) {
                     save_solver_model(app, d, &asked, true);
                 }
@@ -651,11 +685,11 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let t = crate::theme::Tokens::get(ui.ctx());
-            let solve = ui.add(egui::Button::new(egui::RichText::new("  Solve  ").color(t.on_accent)).fill(t.accent));
+            let solve = ui.add(egui::Button::new(egui::RichText::new(format!("  {}  ", lang.tr("Solve"))).color(t.on_accent)).fill(t.accent));
             if solve.clicked() && !text(d, "objective").trim().is_empty() {
                 *confirm = true;
             }
-            if ui.button(" Close ").clicked() {
+            if ui.button(format!(" {} ", lang.tr("Close"))).clicked() {
                 *open = false;
             }
         });
@@ -666,15 +700,15 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
 pub(super) fn solver_results(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open: &mut bool) {
     let lang = app.ui.language;
     let message = d.values.get("message").and_then(Json::as_str).unwrap_or("").to_string();
-    ui.label(message);
+    ui.label(lang.tr_error(&message));
     let changed = d.values.get("changed").and_then(Json::as_bool).unwrap_or(false);
     let restore = d.values.get("restore").and_then(Json::as_bool).unwrap_or(false);
     if changed {
         ui.add_space(4.0);
-        if ui.radio(!restore, "Keep Solver Solution").clicked() {
+        if ui.radio(!restore, lang.tr("Keep Solver Solution")).clicked() {
             d.values.insert("restore".into(), json!(false));
         }
-        if ui.radio(restore, "Restore Original Values").clicked() {
+        if ui.radio(restore, lang.tr("Restore Original Values")).clicked() {
             d.values.insert("restore".into(), json!(true));
         }
     }

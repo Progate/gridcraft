@@ -1033,8 +1033,10 @@ pub(super) const DIALOGS: &[(&str, &str)] = &[
     ("Select a Solving Method:", "解決方法の選択:"),
     ("GRG Nonlinear", "GRG 非線形"),
     ("Solve", "解決"),
-    ("Keep Solver Solution", "ソルバー解を保存"),
-    ("Restore Original Values", "元の値を復元"),
+    ("Keep Solver Solution", "ソルバーの解の保持"),
+    ("Restore Original Values", "解決前の値に戻す"),
+    // The Solver's Add button (追加), not Paste Special's Add operation (加算).
+    ("Solver|Add", "追加"),
     ("The spelling check is complete for the entire sheet.", "シート全体のスペル チェックが完了しました。"),
     ("Not in Dictionary ({cell}):", "辞書にない単語 ({cell}):"),
     ("Suggestions:", "候補:"),
@@ -1769,9 +1771,9 @@ pub(super) const EXTRA: &[(&str, &str)] = &[
     ("Show Below the Ribbon", "リボンの下に表示"),
     ("Show Above the Ribbon", "リボンの上に表示"),
     ("Data Labels|Center", "中央"),
-    ("Inside End", "内側終点"),
+    ("Inside End", "内側"),
     ("Inside Base", "内側軸寄り"),
-    ("Outside End", "外側終点"),
+    ("Outside End", "外側"),
     ("Pie Labels|Inside End", "内部外側"),
     ("Pie Labels|Outside End", "外部"),
     ("Best Fit", "自動調整"),
@@ -2120,6 +2122,41 @@ pub(super) const EXTRA: &[(&str, &str)] = &[
     ("Outline Form", "アウトライン形式"),
     // Data › Solver and What-If Analysis (Excel's Japanese wording for the names; our own for the notes)
     ("Simplex LP", "シンプレックス LP"),
+    ("{range} already holds data. Replace it with the model?", "{range} には既にデータが入っています。モデルで置き換えますか?"),
+    (
+        "Solver found an optimal solution. All constraints are satisfied.",
+        "ソルバーによって最適解が見つかりました。すべての制約条件と最適化条件を満たしています。",
+    ),
+    (
+        "Solver converged to a locally optimal solution. All constraints are satisfied.",
+        "ソルバーによって局所的な最適解に収束されました。すべての制約条件を満たしています。",
+    ),
+    ("Solver could not find a solution that satisfies all constraints.", "ソルバーでは、すべての制約条件を満たす解が見つかりませんでした。"),
+    (
+        "Solver stopped when the best solution stopped improving. All constraints are satisfied.",
+        "最良の解が改善しなくなったため、ソルバーは停止しました。すべての制約条件を満たしています。",
+    ),
+    (
+        "The population converged. The best solution found satisfies all constraints.",
+        "母集団が収束しました。見つかった最良の解はすべての制約条件を満たしています。",
+    ),
+    (
+        "Solver stopped at its evaluation limit; the best solution found satisfies the constraints.",
+        "評価の上限に達したため、ソルバーは停止しました。見つかった最良の解は制約条件を満たしています。",
+    ),
+    (
+        "Solver stopped at its evaluation limit without finding a feasible solution.",
+        "評価の上限に達したため、ソルバーは実行可能な解を見つけられずに停止しました。",
+    ),
+    ("The objective can grow without limit: the problem is unbounded.", "目的セルの値が収束しません。"),
+    (
+        "The model isn't linear in the variable cells, so Simplex LP can't solve it. Try GRG Nonlinear.",
+        "このモデルは変数セルについて線形ではないため、シンプレックス LP では解けません。GRG 非線形を試してください。",
+    ),
+    // Data › What-If Analysis › Data Table
+    ("Row input cell:", "行の代入セル:"),
+    ("Column input cell:", "列の代入セル:"),
+    ("Input cell reference is not valid.", "入力セルの参照が正しくありません。"),
     ("Solver Options", "オプション"),
     ("Reset All", "すべてリセット"),
     ("Load/Save", "読み込み/保存"),
@@ -2651,6 +2688,8 @@ const WORKBOOK_LINKS: &[(&str, &str)] = &[
 /// Engine messages with one varying part, `{}`: the part is translated by the catalog when it
 /// knows it, else kept.
 const MESSAGE_TEMPLATES: &[(&str, &str)] = &[
+    // The parser's detail after the colon is in English; Excel's Japanese message has none.
+    ("There's a problem with this formula: {}", "この数式には問題があります。"),
     (
         "{} isn't allowed on this protected sheet (Review › Unprotect Sheet).",
         "保護されているシートでは{}はできません ([校閲] › [シート保護の解除])。",

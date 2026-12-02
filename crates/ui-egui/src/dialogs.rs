@@ -696,6 +696,9 @@ impl Dialog {
             "equation" => return crate::equation::open_editor(app, &params),
             "consolidate" => consolidate::open(&params),
             "goalSeek" => Dialog::custom("goalSeek", "Goal Seek", json!({"set": active, "to": "0", "changing": ""})),
+            // Data › What-If Analysis › Data Table: the selection is the table, as in Excel, which
+            // asks only for the input cells. `range` keeps the selection the dialog opened on.
+            "dataTable" => Dialog::custom("dataTable", "Data Table", json!({"range": sel, "rowInput": "", "columnInput": ""})),
             "scenarioManager" => scenarios::open(app),
             // Insert ▸ Table (Ctrl+T, Ctrl+L): `insert.table` with `prompt` fills in the current
             // region and whether its first row looks like headers, as Excel's Create Table does.
