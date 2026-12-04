@@ -107,7 +107,21 @@ fn the_japanese_menu_uses_excels_wording() {
     }
     click(&mut h, "指定の範囲内...");
     assert_eq!(dialog(&h).as_deref(), Some("customAutoFilter"));
-    for label in ["抽出条件の指定:", "AND", "OR", "以上", "以下"] {
+    for label in ["抽出条件の指定:", "AND", "OR"] {
         assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+    // The operator dropdowns show their choice as the combo box's value, not a label, so look
+    // for the drawn text.
+    let drawn: Vec<String> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    for label in ["以上", "以下"] {
+        assert!(drawn.iter().any(|t| t == label), "{label}");
     }
 }
