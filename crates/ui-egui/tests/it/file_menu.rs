@@ -715,3 +715,59 @@ fn control_requests_route_to_a_window_and_list_windows() {
     let r = call(&mut h, "engine.execute", serde_json::json!({"command": "cell.get", "params": {"cell": "A1"}, "window": 999}));
     assert_eq!(r["ok"], false, "{r}");
 }
+
+#[test]
+/// Excel saves with Ctrl+S from the File view: a property still being typed on Info is part of the save.
+fn ctrl_s_on_the_file_view_saves_the_property_being_typed() {
+    use egui::accesskit::Role;
+
+    let dir = std::env::temp_dir().join(format!("gridcraft-backstage-ctrl-s-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Report.xlsx");
+    let mut h = harness(Services::default());
+    h.state_mut().run("file.saveAs", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+    h.state_mut().run("ui.backstage", serde_json::json!({"page": "info"})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Title").click();
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Text("2025 Sales".into()));
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(3);
+    assert!(h.state().backstage.is_none(), "saving closes the File view, as the Save entry does");
+    assert_eq!(h.state().session.active().unwrap().wb.props.title, "2025 Sales", "the typed title is committed first");
+    let (wb, _) = gridcraft_engine::io::open_bytes("Report.xlsx", &std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(wb.props.title, "2025 Sales", "the saved file has the title");
+    // Ctrl+Shift+S opens Save As, and a workbook without a file saves through Save As.
+    h.state_mut().run("ui.backstage", serde_json::json!({"page": "info"})).unwrap();
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    h.run_steps(3);
+    assert_eq!(page(&h), Some("saveAs"));
+    let mut fresh = harness(Services::default());
+    fresh.state_mut().run("ui.backstage", serde_json::json!({"page": "info"})).unwrap();
+    fresh.run_steps(3);
+    fresh.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    fresh.run_steps(3);
+    assert_eq!(fresh.state().backstage.as_ref().map(|b| b.page.id()), Some("saveAs"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+/// Export and Save As open the picker in the workbook's folder, as Excel does, not in the home folder.
+fn the_save_picker_starts_in_the_workbooks_folder() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-picker-folder-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (asked, mut h) = pdf_picker_harness(&dir);
+    // Before the workbook has a file, the picker gets a bare name.
+    h.state_mut().run_or_alert("file.exportPdf", serde_json::json!({}));
+    assert_eq!(asked.lock().unwrap().last().map(String::as_str), Some("Book1.pdf"));
+    h.state_mut().run("file.saveAs", serde_json::json!({"path": dir.join("Sales.xlsx").to_string_lossy()})).unwrap();
+    h.state_mut().run_or_alert("file.exportPdf", serde_json::json!({}));
+    assert_eq!(asked.lock().unwrap().last().cloned(), Some(dir.join("Sales.pdf").to_string_lossy().into_owned()));
+    h.state_mut().run("ui.backstage", serde_json::json!({"page": "export"})).unwrap();
+    h.run_steps(3);
+    click(&mut h, "CSV (Comma delimited)");
+    assert_eq!(asked.lock().unwrap().last().cloned(), Some(dir.join("Sales.csv").to_string_lossy().into_owned()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

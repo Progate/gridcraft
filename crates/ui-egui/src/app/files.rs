@@ -1,6 +1,17 @@
 use super::{Json, Notice, NoticeKind, OpenWindow, SheetApp, clean_error, json};
 
 impl SheetApp {
+    /// What to hand the save picker for `file`: the path next to the active workbook when it has
+    /// a file, else the bare name. Excel's Save As and Export open in the workbook's folder; a
+    /// bare name left the picker in the home folder, away from where the exercise keeps its files.
+    pub(crate) fn save_suggestion(&self, file: &str) -> String {
+        let folder = self.session.active().and_then(|d| d.path.as_deref()).and_then(|p| std::path::Path::new(p).parent());
+        match folder {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(file).to_string_lossy().into_owned(),
+            _ => file.to_string(),
+        }
+    }
+
     /// Data ▸ Get Data ▸ From Text/CSV: pick a text file, then Excel's preview dialog (File
     /// Origin, Delimiter, Data Type Detection) loads it into this workbook as a table.
     pub fn import_text_file(&mut self) {

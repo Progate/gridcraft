@@ -504,6 +504,15 @@ mod tests {
         }
     }
 
+    /// The File › New sample names and the Go To / Name Box error read as Japanese Excel does.
+    #[test]
+    fn japanese_names_the_samples_and_the_bad_reference() {
+        for (_, title) in gridcraft_engine::sample::SAMPLES {
+            assert_ne!(Language::Ja.tr(title), *title, "{title} has no Japanese name");
+        }
+        assert_eq!(Language::Ja.tr_error("Reference isn't valid."), "参照が正しくありません。");
+    }
+
     /// Japanese help is keyed by function name: sorted, unique, and every argument it names is one
     /// of that function's arguments in the catalog (a renamed argument would fall back to English).
     #[test]
