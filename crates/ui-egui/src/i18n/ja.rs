@@ -1273,6 +1273,8 @@ pub(super) const DIALOGS: &[(&str, &str)] = &[
         "ピボットテーブルのフィールド名が正しくありません。ピボットテーブル レポートを作成するには、列の名前が付いたリスト形式のデータを使う必要があります。",
     ),
     ("The reference isn't valid.", "参照が正しくありません。"),
+    // 名前ボックスと［ジャンプ］で、読めない参照を入れたとき（Excel と同じ文）
+    ("Reference isn't valid.", "参照が正しくありません。"),
     ("A PivotTable report cannot overlap a table.", "ピボットテーブル レポートをテーブルに重ねることはできません。"),
     (
         "A PivotTable report cannot overlap another PivotTable report.",

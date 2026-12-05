@@ -116,6 +116,8 @@ pub struct Backstage {
     props: [String; 6],
     /// Focus at the end of the previous frame, before egui clears it on Esc.
     text_edit_focused: bool,
+    /// Ctrl+S this frame: Info commits the field being edited before the workbook is saved.
+    commit_now: bool,
     /// Print: the whole workbook rather than the active sheet.
     pub print_all: bool,
     /// Print: fit each sheet on one page.
@@ -148,6 +150,7 @@ impl Backstage {
             page,
             props: Default::default(),
             text_edit_focused: false,
+            commit_now: false,
             print_all: false,
             fit_to_page: false,
             preview_page: 0,
@@ -174,6 +177,22 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let t = Tokens::get(&ctx);
     let lang = app.ui.language;
     let mut out = Outcome::default();
+    // Excel saves with Ctrl+S from the File view too, e.g. right after typing a property on Info.
+    // The grid's shortcuts don't run while this view is up, so without this the key did nothing.
+    let save_key = if app.dialog.is_none() && app.message.is_none() {
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+                Some(true)
+            } else if i.consume_key(Modifiers::COMMAND, Key::S) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    bs.commit_now = save_key == Some(false);
     let (nav_bg, nav_text, nav_sel) =
         if t.dark { (t.accent_soft, t.text, Color32::from_white_alpha(30)) } else { (t.accent, Color32::WHITE, Color32::from_black_alpha(46)) };
     egui::Panel::left("backstage_nav")
@@ -240,6 +259,11 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
         });
     });
     bs.text_edit_focused = ctx.text_edit_focused();
+    match save_key {
+        Some(true) => out.page = Some(Page::SaveAs),
+        Some(false) => save(app, &mut out),
+        None => {}
+    }
     if !typing
         && app.dialog.is_none()
         && app.message.is_none()
@@ -359,7 +383,7 @@ fn new_tiles(app: &mut SheetApp, ui: &mut Ui, out: &mut Outcome) {
             out.close = true;
         }
         for (i, (name, title)) in gridcraft_engine::sample::SAMPLES.iter().enumerate() {
-            if tile(ui, title, Some(i)).clicked() {
+            if tile(ui, lang.tr(title), Some(i)).clicked() {
                 app.run_or_alert("file.new", json!({"sample": name}));
                 out.close = true;
             }
@@ -710,7 +734,7 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
                 draft.clone_from(saved);
             }
             let resp = ui.add(egui::TextEdit::singleline(draft).id(id).desired_width(360.0)).labelled_by(label.id);
-            if resp.lost_focus() && draft != saved {
+            if (resp.lost_focus() || bs.commit_now && resp.has_focus()) && draft != saved {
                 let mut params = serde_json::Map::new();
                 params.insert((*key).to_string(), json!(draft.clone()));
                 app.run_or_alert("file.properties", Json::Object(params));
@@ -817,7 +841,7 @@ pub fn export_as(app: &mut SheetApp, fmt: &str) -> bool {
     let title = app.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
     let stem = std::path::Path::new(&title).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book1").to_string();
     if let Some(pick) = &app.services.pick_save {
-        let Some(path) = pick(&format!("{stem}.{fmt}")) else { return false };
+        let Some(path) = pick(&app.save_suggestion(&format!("{stem}.{fmt}"))) else { return false };
         // The picker may suggest a workbook extension; the export writes the chosen format.
         let path = std::path::Path::new(&path).with_extension(fmt).to_string_lossy().into_owned();
         let mut params = json!({"path": path});
