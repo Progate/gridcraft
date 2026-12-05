@@ -754,6 +754,24 @@ fn ctrl_s_on_the_file_view_saves_the_property_being_typed() {
 }
 
 #[test]
+/// Ctrl+Shift+S while typing a property commits it before switching to Save As, so the copy keeps it.
+fn ctrl_shift_s_on_the_file_view_keeps_the_property_being_typed() {
+    use egui::accesskit::Role;
+
+    let mut h = harness(Services::default());
+    h.state_mut().run("ui.backstage", serde_json::json!({"page": "info"})).unwrap();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Title").click();
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::Text("2025 Sales".into()));
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+    h.run_steps(3);
+    assert_eq!(page(&h), Some("saveAs"));
+    assert_eq!(h.state().session.active().unwrap().wb.props.title, "2025 Sales", "the typed title is committed before Save As");
+}
+
+#[test]
 /// Export and Save As open the picker in the workbook's folder, as Excel does, not in the home folder.
 fn the_save_picker_starts_in_the_workbooks_folder() {
     let dir = std::env::temp_dir().join(format!("gridcraft-picker-folder-{}", std::process::id()));

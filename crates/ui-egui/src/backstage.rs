@@ -192,7 +192,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     } else {
         None
     };
-    bs.commit_now = save_key == Some(false);
+    // Both keys commit a focused property first: Save As switches the page after this frame, so
+    // `info` never sees the field lose focus and the copy would keep the old value.
+    bs.commit_now = save_key.is_some();
     let (nav_bg, nav_text, nav_sel) =
         if t.dark { (t.accent_soft, t.text, Color32::from_white_alpha(30)) } else { (t.accent, Color32::WHITE, Color32::from_black_alpha(46)) };
     egui::Panel::left("backstage_nav")
