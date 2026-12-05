@@ -4,11 +4,11 @@
 
 Each entry is an Excel ribbon or menu command (feature names only). It counts as implemented when GridCraft registers a command with the same id. This measures breadth only; the overall assessment (depth, fidelity, effort) is in [target-app-parity.md](target-app-parity.md).
 
-**Overall: 281 / 296 commands implemented (94.9%).**
+**Overall: 285 / 300 commands implemented (95.0%).**
 
 | Tab | Implemented | Total | Parity |
 |---|---|---|---|
-| File | 11 | 11 | 100% |
+| File | 15 | 15 | 100% |
 | Home | 94 | 94 | 100% |
 | Insert | 18 | 25 | 72% |
 | Draw | 4 | 4 | 100% |
@@ -25,7 +25,7 @@ Each entry is an Excel ribbon or menu command (feature names only). It counts as
 | PivotTable Analyze | 13 | 13 | 100% |
 | PivotTable Design | 4 | 4 | 100% |
 
-## File (11 / 11, 100%)
+## File (15 / 15, 100%)
 
 Implemented:
 
@@ -39,6 +39,10 @@ Implemented:
 - `file.exportCsv` CSV (Export)
 - `file.exportHtml` Web Page (Export)
 - `file.properties` Properties (Info)
+- `file.alwaysOpenReadOnly` Always Open Read-Only (Info)
+- `file.encryptWithPassword` Encrypt with Password (Info)
+- `file.markAsFinal` Mark as Final (Info)
+- `file.generalOptions` General Options (Save As)
 - `file.options` Options (Options)
 
 ## Home (94 / 94, 100%)
