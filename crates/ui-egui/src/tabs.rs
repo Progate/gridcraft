@@ -16,24 +16,6 @@ fn rename_needs_focus(has_focus: bool, lost_focus: bool) -> bool {
     !has_focus && !lost_focus
 }
 
-/// The modifiers held when the primary button came up this frame, else the frame's modifiers.
-///
-/// A browser can deliver a quick Shift-click's button release and its Shift release in the same
-/// frame; by then the frame's modifiers say Shift is up, and the click activated the sheet instead
-/// of grouping or spanning. The release event keeps the keys that were down when it happened.
-fn click_modifiers(ui: &Ui) -> egui::Modifiers {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
-                _ => None,
-            })
-            .unwrap_or(i.modifiers)
-    })
-}
-
 /// Rows of the All Sheets navigator as `(workbook index, name)`. Hidden sheets stay out, like on the tab strip:
 /// Unhide is the way to reach them.
 fn navigator_items(sheets: &[Arc<Sheet>]) -> Vec<(String, String)> {
@@ -349,7 +331,7 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                     }
                                     // A right-click activates the tab too, as in Excel, so the menu's sheet commands (Protect
                                     // Sheet, Select All Sheets) act on the sheet that was clicked rather than the one that was active.
-                                    let mods = if resp.clicked() { click_modifiers(ui) } else { ui.input(|inp| inp.modifiers) };
+                                    let mods = crate::widgets::pointer_modifiers(ui.ctx());
                                     let pointing = app.editor.as_ref().is_some_and(|e| e.can_point());
                                     if resp.clicked() && mods.shift && !mods.command && pointing {
                                         point_sheet_span(app, i);
