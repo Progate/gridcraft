@@ -10,11 +10,14 @@ use super::{Dialog, Field, Json, SheetApp, json};
 
 /// The paper sizes offered by Page Layout › Size and Page Setup › Page, in that order. B4/B5/B6
 /// are the JIS sizes Japanese Excel uses; the ISO ones stay selectable by name.
-pub(crate) const PAPER_SIZES: [&str; 20] = [
+pub(crate) const PAPER_SIZES: [&str; 23] = [
     "Letter",
     "Legal",
     "Tabloid",
     "Executive",
+    "A0",
+    "A1",
+    "A2",
     "A3",
     "A4",
     "A5",

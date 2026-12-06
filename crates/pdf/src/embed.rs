@@ -284,7 +284,7 @@ impl FontSet {
 
     /// The PDF objects of the font in `slot`, numbered from `first` (five objects: Type0 font,
     /// CIDFont, font descriptor, font program, ToUnicode CMap). `None` when subsetting fails.
-    pub(crate) fn objects(&self, slot: usize, first: u32) -> Option<Vec<(u32, Vec<u8>)>> {
+    pub(crate) fn objects(&self, slot: usize, first: u32) -> Option<Vec<(u32, EmbedObject)>> {
         let s = self.slots.get(slot)?;
         let f = &s.font;
         let subset = subsetter::subset(&f.data, f.index, &s.remap).ok()?;
@@ -296,7 +296,7 @@ impl FontSet {
         out.push((
             type0,
             format!("<< /Type /Font /Subtype /Type0 /BaseFont /{type0_name} /Encoding /Identity-H /DescendantFonts [{cid_id} 0 R] /ToUnicode {cmap_id} 0 R >>")
-                .into_bytes(),
+                .into(),
         ));
         let mut widths = String::from("[0 [");
         for (i, (w, _)) in s.glyphs.iter().enumerate() {
@@ -312,7 +312,7 @@ impl FontSet {
             format!(
                 "<< /Type /Font /Subtype /{subtype} /BaseFont /{base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {desc_id} 0 R /DW {DEFAULT_WIDTH} /W {widths}{gid_map} >>"
             )
-            .into_bytes(),
+            .into(),
         ));
         let [x0, y0, x1, y1] = f.bbox;
         let file_key = if f.cff { "FontFile3" } else { "FontFile2" };
@@ -325,16 +325,13 @@ impl FontSet {
                 f.cap_height,
                 if f.bold { 140 } else { 80 }
             )
-            .into_bytes(),
+            .into(),
         ));
-        let dict = if f.cff {
-            format!("<< /Subtype /CIDFontType0C /Length {} >>", program.len())
-        } else {
-            format!("<< /Length {0} /Length1 {0} >>", program.len())
-        };
-        out.push((file_id, stream(dict, &program)));
+        // The writer adds `/Length` itself.
+        let entries = if f.cff { "/Subtype /CIDFontType0C".to_string() } else { format!("/Length1 {}", program.len()) };
+        out.push((file_id, EmbedObject::Stream(entries, program)));
         let cmap = to_unicode(&s.glyphs);
-        out.push((cmap_id, stream(format!("<< /Length {} >>", cmap.len()), cmap.as_bytes())));
+        out.push((cmap_id, EmbedObject::Stream(String::new(), cmap.into_bytes())));
         Some(out)
     }
 }
@@ -346,13 +343,18 @@ fn script_order(c: char) -> [Script; 3] {
     if hangul { [Script::Korean, Script::Japanese, Script::Chinese] } else { [Script::Japanese, Script::Chinese, Script::Korean] }
 }
 
-/// A stream object: `dict`, then the data.
-fn stream(dict: String, data: &[u8]) -> Vec<u8> {
-    let mut o = dict.into_bytes();
-    o.extend_from_slice(b"\nstream\n");
-    o.extend_from_slice(data);
-    o.extend_from_slice(b"\nendstream");
-    o
+/// One PDF object of an embedded font, for the document's object writer.
+pub(crate) enum EmbedObject {
+    /// A dictionary (the object body without `obj` framing).
+    Dict(String),
+    /// A stream: its dictionary entries other than `/Length`, then the data.
+    Stream(String, Vec<u8>),
+}
+
+impl From<String> for EmbedObject {
+    fn from(body: String) -> Self {
+        EmbedObject::Dict(body)
+    }
 }
 
 /// The six-letter subset prefix of a font's name (ISO 32000-1 9.6.4), derived from the glyphs it

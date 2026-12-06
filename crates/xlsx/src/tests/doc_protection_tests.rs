@@ -3,7 +3,7 @@
 
 use std::io::Read as _;
 
-use gridcraft_model::{PasswordHash, Workbook};
+use gridcraft_model::{PasswordHash, Workbook, WriteReservation};
 
 use crate::{decrypt, encrypt, is_marked_final, read_xlsx, set_marked_final, write_xlsx};
 
@@ -17,23 +17,25 @@ fn part(bytes: &[u8], name: &str) -> String {
 #[test]
 fn read_only_recommended_and_password_to_modify_round_trip() {
     let mut wb = Workbook::new();
-    wb.read_only_recommended = true;
+    wb.write_reservation = Some(WriteReservation { read_only_recommended: true, ..WriteReservation::default() });
     let bytes = write_xlsx(&wb).unwrap();
     let xml = part(&bytes, "xl/workbook.xml");
     assert!(xml.contains("<fileVersion appName=\"gridcraft\"/><fileSharing readOnlyRecommended=\"1\"/><workbookPr"), "{xml}");
     let (back, _) = read_xlsx(&bytes).unwrap();
-    assert!(back.read_only_recommended && back.modify_password.is_none());
+    assert!(back.write_reservation.as_ref().is_some_and(|r| r.read_only_recommended && r.password.is_none()));
 
-    wb.modify_password = Some(PasswordHash::new_sha512("edit", b"0123456789abcdef"));
-    wb.reservation_user = "Sato & Co".into();
+    let r = wb.write_reservation.as_mut().unwrap();
+    r.password = Some(PasswordHash::new_sha512("edit", b"0123456789abcdef"));
+    r.user_name = "Sato & Co".into();
     let bytes = write_xlsx(&wb).unwrap();
     let xml = part(&bytes, "xl/workbook.xml");
     assert!(xml.contains("<fileSharing readOnlyRecommended=\"1\" userName=\"Sato &amp; Co\" algorithmName=\"SHA-512\" hashValue=\""), "{xml}");
     assert!(xml.contains("spinCount=\"100000\"/>"), "{xml}");
     let (back, _) = read_xlsx(&bytes).unwrap();
-    assert_eq!(back.modify_password, wb.modify_password);
-    assert_eq!(back.reservation_user, "Sato & Co");
-    assert!(back.modify_password.as_ref().is_some_and(|h| h.verify("edit") == Ok(true)));
+    let (r, back) = (wb.write_reservation.as_ref().unwrap(), back.write_reservation.unwrap());
+    assert_eq!(back.password, r.password);
+    assert_eq!(back.user_name, "Sato & Co");
+    assert!(back.password.as_ref().is_some_and(|h| h.verify("edit") == Ok(true)));
 
     // Neither set: no element.
     let xml = part(&write_xlsx(&Workbook::new()).unwrap(), "xl/workbook.xml");

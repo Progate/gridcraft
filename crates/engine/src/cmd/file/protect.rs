@@ -52,21 +52,41 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Whether `wb` asks to be opened read-only (its `fileSharing` reservation's readOnlyRecommended).
+pub fn read_only_recommended(wb: &gridcraft_model::Workbook) -> bool {
+    wb.write_reservation.as_ref().is_some_and(|r| r.read_only_recommended)
+}
+
+/// Whether `wb` has a password to modify (its `fileSharing` reservation's password).
+pub fn has_modify_password(wb: &gridcraft_model::Workbook) -> bool {
+    wb.write_reservation.as_ref().is_some_and(|r| r.password.is_some())
+}
+
+/// Changes `wb`'s write reservation with `f`, dropping it when it no longer asks for anything
+/// (no password to modify, no read-only recommendation), so the file writes no `fileSharing`.
+fn with_reservation(wb: &mut gridcraft_model::Workbook, f: impl FnOnce(&mut gridcraft_model::WriteReservation)) {
+    let r = wb.write_reservation.get_or_insert_with(Default::default);
+    f(r);
+    if r.password.is_none() && !r.read_only_recommended {
+        wb.write_reservation = None;
+    }
+}
+
 /// The state the interface shows: `{readOnlyRecommended, final, encrypted, modifyPassword}`.
 pub fn state(s: &Session) -> Json {
     let Some(d) = s.active() else { return Json::Null };
     json!({
-        "readOnlyRecommended": d.wb.read_only_recommended,
+        "readOnlyRecommended": read_only_recommended(&d.wb),
         "final": gridcraft_xlsx::is_marked_final(&d.wb),
         "encrypted": d.wb.open_password.is_some(),
-        "modifyPassword": d.wb.modify_password.is_some(),
+        "modifyPassword": has_modify_password(&d.wb),
     })
 }
 
 fn always_open_read_only(s: &mut Session, p: &Json) -> Result<Json> {
-    let on = bool_param(p, "on").unwrap_or(!s.doc()?.wb.read_only_recommended);
+    let on = bool_param(p, "on").unwrap_or(!read_only_recommended(&s.doc()?.wb));
     edit(s, |cx| {
-        cx.wb.read_only_recommended = on;
+        with_reservation(&mut cx.wb, |r| r.read_only_recommended = on);
         Ok(json!({"on": on}))
     })
 }
@@ -145,16 +165,18 @@ fn general_options(s: &mut Session, p: &Json) -> Result<Json> {
             cx.wb.open_password = pw.map(gridcraft_model::Secret);
         }
         if let Some(h) = modify_hash {
-            cx.wb.reservation_user = if h.is_some() { user } else { String::new() };
-            cx.wb.modify_password = h;
+            with_reservation(&mut cx.wb, |r| {
+                r.user_name = if h.is_some() { user } else { String::new() };
+                r.password = h;
+            });
         }
         if let Some(on) = read_only {
-            cx.wb.read_only_recommended = on;
+            with_reservation(&mut cx.wb, |r| r.read_only_recommended = on);
         }
         Ok(json!({
             "encrypted": cx.wb.open_password.is_some(),
-            "modifyPassword": cx.wb.modify_password.is_some(),
-            "readOnlyRecommended": cx.wb.read_only_recommended,
+            "modifyPassword": has_modify_password(&cx.wb),
+            "readOnlyRecommended": read_only_recommended(&cx.wb),
         }))
     })
 }
@@ -163,6 +185,7 @@ fn general_options(s: &mut Session, p: &Json) -> Result<Json> {
 mod tests {
     use serde_json::json;
 
+    use super::{has_modify_password, read_only_recommended};
     use crate::Session;
 
     fn session() -> Session {
@@ -175,7 +198,7 @@ mod tests {
     fn protect_workbook_settings_are_saved_like_excel() {
         let mut s = session();
         s.execute("file.alwaysOpenReadOnly", json!({})).unwrap();
-        assert!(s.doc().unwrap().wb.read_only_recommended);
+        assert!(read_only_recommended(&s.doc().unwrap().wb));
         s.execute("file.markAsFinal", json!({"status": "最終版"})).unwrap();
         assert!(gridcraft_xlsx::is_marked_final(&s.doc().unwrap().wb));
         assert_eq!(s.doc().unwrap().wb.props.content_status, "最終版");
@@ -185,7 +208,7 @@ mod tests {
 
         let bytes = crate::io::save_bytes(&s.doc().unwrap().wb, "Book.xlsx").unwrap();
         let (wb, _) = crate::io::open_bytes("Book.xlsx", &bytes).unwrap();
-        assert!(wb.read_only_recommended);
+        assert!(read_only_recommended(&wb));
         assert!(gridcraft_xlsx::is_marked_final(&wb));
         assert_eq!(wb.props.content_status, "Final");
 
@@ -220,12 +243,12 @@ mod tests {
         let mut s = session();
         s.execute("file.generalOptions", json!({"modifyPassword": "edit", "readOnlyRecommended": true})).unwrap();
         let wb = &s.doc().unwrap().wb;
-        assert!(wb.modify_password.as_ref().is_some_and(|h| h.verify("edit") == Ok(true)));
+        assert!(wb.write_reservation.as_ref().and_then(|r| r.password.as_ref()).is_some_and(|h| h.verify("edit") == Ok(true)));
         let bytes = crate::io::save_bytes(wb, "Book.xlsx").unwrap();
         let (back, _) = crate::io::open_bytes("Book.xlsx", &bytes).unwrap();
-        assert!(back.read_only_recommended && back.modify_password.is_some());
+        assert!(read_only_recommended(&back) && has_modify_password(&back));
         s.execute("file.generalOptions", json!({"modifyPassword": ""})).unwrap();
-        assert!(s.doc().unwrap().wb.modify_password.is_none());
+        assert!(!has_modify_password(&s.doc().unwrap().wb));
         assert!(s.execute("file.generalOptions", json!({"openPassword": 5})).is_err());
     }
 }

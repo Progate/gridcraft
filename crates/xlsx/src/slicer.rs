@@ -21,11 +21,11 @@ const NS_X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/m
 const NS_X15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
 const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// Workbook extension listing the table slicer caches.
-const EXT_WORKBOOK_TABLE_CACHES: &str = "{46BE6895-7355-4a93-B00E-2C351335B9C9}";
+pub(crate) const EXT_WORKBOOK_TABLE_CACHES: &str = "{46BE6895-7355-4a93-B00E-2C351335B9C9}";
 /// Worksheet extension listing the slicer parts of table slicers.
 pub const EXT_SHEET_TABLE_SLICERS: &str = "{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}";
 /// Workbook extension listing the PivotTable slicer caches (Excel 2010).
-const EXT_WORKBOOK_PIVOT_CACHES: &str = "{BBE1A952-AA13-448e-AADC-164F8A28A991}";
+pub(crate) const EXT_WORKBOOK_PIVOT_CACHES: &str = "{BBE1A952-AA13-448e-AADC-164F8A28A991}";
 /// Worksheet extension listing the slicer parts of PivotTable slicers (Excel 2010).
 pub const EXT_SHEET_PIVOT_SLICERS: &str = "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}";
 /// Slicer cache extension naming the table and column.
