@@ -331,7 +331,7 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                     }
                                     // A right-click activates the tab too, as in Excel, so the menu's sheet commands (Protect
                                     // Sheet, Select All Sheets) act on the sheet that was clicked rather than the one that was active.
-                                    let mods = ui.input(|inp| inp.modifiers);
+                                    let mods = crate::widgets::pointer_modifiers(ui.ctx());
                                     let pointing = app.editor.as_ref().is_some_and(|e| e.can_point());
                                     if resp.clicked() && mods.shift && !mods.command && pointing {
                                         point_sheet_span(app, i);

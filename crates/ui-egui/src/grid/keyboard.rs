@@ -2,9 +2,9 @@ use super::geo::Geo;
 use super::menus::is_checkbox;
 use super::{CellRef, Drag, Sheet, SheetApp, json};
 
-/// Grid keyboard handling when no text field has focus.
-#[allow(clippy::cognitive_complexity)] // Excel's grid keys in one place, one branch per key.
-pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
+/// Whether the grid (or a chart sheet in its place) takes this frame's keys: no editor, dialog,
+/// menu or other field has them. It also gives the grid the focus and its arrows, Tab and Escape.
+fn takes_keyboard(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response) -> bool {
     // Focus left on an editor that no longer exists goes back to the grid.
     let stale = [
         egui::Id::unique("gridcraft.cell_editor"),
@@ -31,7 +31,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
         || matches!(app.grid.drag, Drag::Fill { menu: true, .. })
         || app.macros.question.is_some()
     {
-        return;
+        return false;
     }
     if ctx.memory(|m| m.focused()).is_none() {
         resp.request_focus();
@@ -40,6 +40,56 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     ctx.memory_mut(|m| {
         m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
     });
+    true
+}
+
+/// Keys on a chart sheet, which has no cells: typing over the selected title, F2, Delete and Esc
+/// on it, Ctrl+Page Up/Down to the next sheet, and the file and undo shortcuts (Ctrl+S, Ctrl+Z…).
+/// The cell keys (arrows, fill, formats) have nothing to act on there, as in Excel.
+pub(super) fn chart_sheet_keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response) {
+    if !takes_keyboard(app, ctx, resp) {
+        return;
+    }
+    let events = ctx.input(|i| i.events.clone());
+    let shortcut_pressed =
+        events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers: m, .. } if !m.alt && (m.ctrl || m.command)));
+    for ev in events {
+        match ev {
+            egui::Event::Text(text) if !shortcut_pressed && !text.is_empty() && text.chars().all(|c| !c.is_control()) => {
+                if let Some((id, el)) = app.selected_chart_element() {
+                    app.begin_chart_text_edit(id, el, Some(text));
+                    return;
+                }
+            }
+            egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
+                use egui::Key;
+                match key {
+                    Key::Delete | Key::Backspace if delete_chart_element(app) => {}
+                    Key::F2 if let Some((id, el)) = app.selected_chart_element() => {
+                        app.begin_chart_text_edit(id, el, None);
+                    }
+                    Key::Escape => app.grid.chart_element = None,
+                    Key::PageDown if m.command => app.run_or_alert("sheet.next", json!({})),
+                    Key::PageUp if m.command => app.run_or_alert("sheet.previous", json!({})),
+                    Key::S | Key::Z | Key::Y | Key::O | Key::N | Key::W | Key::P
+                        if m.command && !crate::keymap::altgr_text(ctx, m, ctx.os() == egui::os::OperatingSystem::Mac) =>
+                    {
+                        crate::ribbon::shortcut(app, key, m)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Grid keyboard handling when no text field has focus.
+#[allow(clippy::cognitive_complexity)] // Excel's grid keys in one place, one branch per key.
+pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
+    if !takes_keyboard(app, ctx, resp) {
+        return;
+    }
     let events = grid_events(app, ctx, sh);
     // A shortcut key that also types a character (Shift+Space sends Text(" ")) must not start an edit.
     let shortcut_pressed = events.iter().any(|e| {

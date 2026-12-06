@@ -303,3 +303,18 @@ fn formula_arrow_pointing_restarts_from_the_edited_cell_after_typing() {
     h.run_steps(1);
     assert_eq!(h.state().editor.as_ref().unwrap().text, "=B2+B3");
 }
+
+#[test]
+fn a_quick_shift_click_extends_the_selection_when_shift_comes_up_in_the_same_frame() {
+    let mut h = harness("B2");
+    let pos = point(&h, "D5");
+    frame(&mut h, Event::PointerMoved(pos));
+    // A browser host can hand over the press, the release and Shift coming up in one frame.
+    h.input_mut().events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+    }
+    h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(3);
+    assert_selection(&h, "B2", "D5");
+}
