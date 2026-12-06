@@ -58,7 +58,7 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
     // Enter/Space synthesize egui clicks; only real pointer clicks use sheet coordinates.
     let primary_clicked = resp.clicked_by(egui::PointerButton::Primary);
     let pointer = ctx.input(|i| i.pointer.clone());
-    let mods = ctx.input(|i| i.modifiers);
+    let mods = crate::widgets::pointer_modifiers(&ctx);
     let mut selection_modifiers = mods;
     match app.grid.selection_mode {
         SelectionMode::Extend => selection_modifiers.shift = true,

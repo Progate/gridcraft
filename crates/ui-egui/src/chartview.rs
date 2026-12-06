@@ -769,6 +769,32 @@ pub fn chart_data_handle(app: &SheetApp, geo: &Geo, sh: &Sheet, p: Pos2) -> Opti
         .map(|(h, _)| (id, data.values, h))
 }
 
+/// The title of a chart sheet's chart drawn in `area` under `at` (see [`chart_element_at`]).
+pub fn chart_sheet_element_at(p: &Painter, area: Rect, wb: &Workbook, si: usize, sh: &Sheet, at: Pos2) -> Option<gridcraft_chart::ChartElement> {
+    let ch = sh.charts.first()?;
+    let r = chart_sheet_rect(area);
+    let data = resolve(p.ctx(), wb, si, ch);
+    let m = EguiMeasure { painter: p, z: 1.0 };
+    gridcraft_chart::element_at(ch, &data, r.width(), r.height(), &m, at.x - r.min.x, at.y - r.min.y)
+}
+
+/// Where `element` of a chart sheet's chart drawn in `area` is (see [`chart_element_rect`]).
+pub fn chart_sheet_element_rect(
+    p: &Painter,
+    area: Rect,
+    wb: &Workbook,
+    si: usize,
+    sh: &Sheet,
+    element: gridcraft_chart::ChartElement,
+) -> Option<Rect> {
+    let ch = sh.charts.first()?;
+    let r = chart_sheet_rect(area);
+    let data = resolve(p.ctx(), wb, si, ch);
+    let m = EguiMeasure { painter: p, z: 1.0 };
+    let [x, y, w, h] = gridcraft_chart::element_rect(ch, &data, r.width(), r.height(), &m, element)?;
+    Some(Rect::from_min_size(r.min + vec2(x, y), vec2(w, h)))
+}
+
 /// Where object `o` sits on the sheet (logical coordinates), when it exists on `sh`.
 pub fn object_rect(geo: &Geo, sh: &Sheet, o: ObjRef) -> Option<Rect> {
     sh.object_anchor(o).map(|a| anchor_rect(geo, sh, &a))

@@ -799,8 +799,11 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                     ui.vertical(|ui| {
                         let label = ui.label(lang.tr(label));
                         let mut s = d.values.get(key).and_then(Json::as_str).unwrap_or_default().to_string();
-                        if ui.add(egui::TextEdit::singleline(&mut s).password(!d.show_password).desired_width(320.0)).labelled_by(label.id).changed()
-                        {
+                        let r = ui.add(egui::TextEdit::singleline(&mut s).password(!d.show_password).desired_width(320.0)).labelled_by(label.id);
+                        // Confirm Password opens ready for the password, as Excel's: without the
+                        // focus, what was typed went nowhere and Enter reported a mismatch.
+                        take_first_focus(d, &r);
+                        if r.changed() {
                             d.values.insert(key.into(), json!(s));
                         }
                         ui.checkbox(&mut d.show_password, lang.tr("Show password"));
@@ -871,7 +874,12 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                     // A note can carry user data (a URL, a file or sheet name); `tr` reads a `|` as a
                     // context separator, so such a note is shown as it is.
                     let text = if t.contains('|') { t.as_str() } else { lang.tr(&t) };
-                    ui.label(egui::RichText::new(text).small());
+                    // A grid cell doesn't wrap its text: Confirm Password's long caution stretched
+                    // the window across the screen and pushed OK off it. Notes wrap at the fields' width.
+                    ui.scope(|ui| {
+                        ui.set_max_width(340.0);
+                        ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
+                    });
                 }
             }
             ui.end_row();

@@ -15,6 +15,25 @@ fn tr<'a>(ui: &Ui, text: &'a str) -> &'a str {
     i18n::current(ui.ctx()).tr(text)
 }
 
+/// The modifiers held at this frame's last primary button press or release, else the frame's.
+///
+/// A click reads the keys held when it happened. A browser host can deliver a quick Shift-click
+/// and the Shift key coming up in the same frame; by the frame's end its modifiers say Shift is up,
+/// and the click was taken as a plain one (a sheet tab activated instead of grouping or spanning, a
+/// cell selected instead of extending the selection). A pointer event keeps the keys of its moment.
+pub fn pointer_modifiers(ctx: &egui::Context) -> egui::Modifiers {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
 /// Keyboard shortcuts shown after a ribbon tooltip's command name: Excel for Mac's on macOS,
 /// Excel for Windows' elsewhere (each one GridCraft binds). Only the name is translated.
 const TOOLTIP_SHORTCUTS: &[(&str, &str, &str)] = &[

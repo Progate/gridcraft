@@ -413,12 +413,29 @@ fn show_grid_interactions(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Re
 
 /// A chart sheet: its chart fills the window, with no grid or headings. The chart is selected
 /// (the Chart Design and Format tabs show), and a right-click opens its menu as on a worksheet.
+/// Its titles are picked and typed over as on a worksheet's chart, and the sheet takes the
+/// keys that need no cells (Ctrl+S among them).
 fn show_chart_sheet(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Response, rect: Rect, wb: &Workbook, si: usize, sh: &Sheet) {
     crate::chartview::paint_chart_sheet(ui.painter(), rect, wb, si, sh);
     let chart = sh.charts.first().map(|c| gridcraft_engine::model::ObjRef::new(gridcraft_engine::model::ObjKind::Chart, c.id));
     if app.selected_object.is_none() || app.selected_object.is_some_and(|o| Some(o) != chart) {
         app.selected_object = chart;
     }
+    // A click on a title selects it, a second click on the selected title edits it (Excel).
+    if let Some(o) = chart
+        && resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        match crate::chartview::chart_sheet_element_at(ui.painter(), rect, wb, si, sh, p) {
+            Some(e) if app.selected_chart_element() == Some((o.id, e)) => {
+                app.begin_chart_text_edit(o.id, e, None);
+            }
+            Some(e) => app.grid.chart_element = Some((o.id, e)),
+            None => app.grid.chart_element = None,
+        }
+    }
+    crate::chart_text::show_on_chart_sheet(app, ui, rect, wb, sh);
+    super::keyboard::chart_sheet_keyboard(app, &ui.ctx().clone(), resp);
     if let Some(o) = chart
         && (resp.secondary_clicked() || resp.drag_started_by(egui::PointerButton::Secondary))
         && let Some(p) = resp.interact_pointer_pos()

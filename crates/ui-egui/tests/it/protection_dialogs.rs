@@ -133,3 +133,26 @@ fn new_range_adds_an_edit_range_and_typing_into_it_asks_for_its_password() {
         ["範囲の編集の許可", "新しい範囲", "ロック解除範囲", "パスワードの確認", "範囲{n}"]
     );
 }
+
+#[test]
+fn confirm_password_wraps_its_caution_and_enter_confirms() {
+    let mut h = crate::support::blank_harness(4);
+    h.state_mut().open_dialog("protectSheet", json!({}));
+    type_into_password(&mut h, "kagi");
+    ok(&mut h);
+    assert_eq!(dialog(&h).as_deref(), Some("confirmPassword"));
+    // The box to reenter the password has the keyboard: no click is needed before typing.
+    h.run_steps(3);
+    h.input_mut().events.push(Event::Text("kagi".into()));
+    h.run_steps(2);
+    // The caution wraps: the window stays dialog-sized, its OK on the screen.
+    let window = h.get_by_role(Role::Window).rect();
+    let ok_button = h.get_by_label("   OK   ").rect();
+    assert!(window.width() < 480.0, "the dialog is {} wide", window.width());
+    assert!(ok_button.right() <= 1200.0 && ok_button.right() <= window.right() + 1.0);
+    // Enter in the password box is OK, as in Excel.
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(dialog(&h).is_none());
+    assert!(h.state().active_sheet_protected());
+}
