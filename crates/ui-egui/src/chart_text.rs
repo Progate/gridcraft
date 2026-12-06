@@ -105,15 +105,40 @@ pub(crate) fn before_ui(app: &mut SheetApp, ctx: &egui::Context) {
     }
 }
 
-/// Frames the selected title and draws the in-place editor over the title being edited.
+/// Where a sheet draws its charts' titles: screen rects of a title and of a whole chart, the
+/// area an editor may cover, and the zoom the titles are drawn at.
+struct Place<'a> {
+    element: &'a dyn Fn(u32, ChartElement) -> Option<Rect>,
+    chart: &'a dyn Fn(u32) -> Option<Rect>,
+    clip: Rect,
+    z: f32,
+}
+
+/// Frames the selected title and draws the in-place editor over the title being edited, for a
+/// chart on a worksheet.
 pub(crate) fn show(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, wb: &Workbook, sh: &Sheet) {
     let si = wb.active_sheet();
+    let painter = ui.painter().clone();
+    let element = |id, el| crate::chartview::chart_element_rect(&painter, geo, wb, si, sh, id, el).map(|r| geo.mirror_rect(r));
+    let chart = |id| sh.charts.iter().find(|c| c.id == id).map(|c| geo.mirror_rect(crate::chartview::anchor_rect(geo, sh, &c.anchor)));
+    show_in(app, ui, &Place { element: &element, chart: &chart, clip: geo.cells, z: geo.z });
+}
+
+/// The same for a chart sheet, whose chart fills `area`.
+pub(crate) fn show_on_chart_sheet(app: &mut SheetApp, ui: &mut egui::Ui, area: Rect, wb: &Workbook, sh: &Sheet) {
+    let si = wb.active_sheet();
+    let painter = ui.painter().clone();
+    let element = |_, el| crate::chartview::chart_sheet_element_rect(&painter, area, wb, si, sh, el);
+    let chart = |_| Some(crate::chartview::chart_sheet_rect(area));
+    show_in(app, ui, &Place { element: &element, chart: &chart, clip: area, z: 1.0 });
+}
+
+fn show_in(app: &mut SheetApp, ui: &mut egui::Ui, place: &Place<'_>) {
     if let Some((id, element)) = app.selected_chart_element()
         && app.grid.chart_text.is_none()
     {
-        match crate::chartview::chart_element_rect(ui.painter(), geo, wb, si, sh, id, element) {
+        match (place.element)(id, element) {
             Some(r) => {
-                let r = geo.mirror_rect(r);
                 let t = theme::Tokens::get(ui.ctx());
                 ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0, t.sheet_control_border), StrokeKind::Outside);
                 for c in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()] {
@@ -130,14 +155,12 @@ pub(crate) fn show(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, wb: &Workbo
         app.grid.chart_text = Some(ed);
         return;
     }
-    let Some(r) = crate::chartview::chart_element_rect(ui.painter(), geo, wb, si, sh, ed.chart, ed.element)
-        .or_else(|| sh.charts.iter().find(|c| c.id == ed.chart).map(|c| crate::chartview::anchor_rect(geo, sh, &c.anchor)))
-    else {
+    let Some(r) = (place.element)(ed.chart, ed.element).or_else(|| (place.chart)(ed.chart)) else {
         return;
     };
     // At least wide enough to type in, centred where the title is.
-    let size = vec2(r.width().max(160.0 * geo.z.max(0.5)), (16.0 * geo.z).max(20.0));
-    let rect = geo.mirror_rect(Rect::from_center_size(r.center(), size)).intersect(geo.cells);
+    let size = vec2(r.width().max(160.0 * place.z.max(0.5)), (16.0 * place.z).max(20.0));
+    let rect = Rect::from_center_size(r.center(), size).intersect(place.clip);
     if !rect.is_positive() {
         app.grid.chart_text = Some(ed);
         return;
@@ -154,7 +177,7 @@ pub(crate) fn show(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, wb: &Workbo
         .add(
             TextEdit::singleline(&mut ed.text)
                 .id(id)
-                .font(FontId::proportional((12.0 * geo.z).max(9.0)))
+                .font(FontId::proportional((12.0 * place.z).max(9.0)))
                 .text_color(Color32::from_gray(0x40))
                 .align(egui::Align2::CENTER_CENTER)
                 .frame(egui::Frame::NONE)
