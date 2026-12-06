@@ -72,3 +72,50 @@ fn shift_clicking_a_tab_while_pointing_spans_the_sheets_instead_of_grouping_them
     assert_eq!(summary.cell(b4).and_then(|c| c.formula.as_ref()).map(|f| f.text.as_str()), Some("SUM(East:West!A2)"));
     assert_eq!(summary.value(b4).display(), "6");
 }
+
+/// A Shift-click whose Shift key comes up in the same frame as the button, as a quick click in a
+/// browser delivers it: the release event still says Shift was held.
+fn quick_click(h: &mut Harness, at: Pos2, modifiers: Modifiers) {
+    h.input_mut().events.push(Event::ModifiersChanged(modifiers));
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers });
+    h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(3);
+}
+
+fn four_sheets() -> gridcraft_engine::Session {
+    let mut s = crate::support::blank_session();
+    s.execute("sheet.rename", json!({"sheet": 0, "name": "Summary"})).unwrap();
+    for name in ["East", "Mid", "West"] {
+        s.execute("home.insertSheet", json!({"name": name})).unwrap();
+    }
+    s.execute("sheet.activate", json!({"sheet": 1})).unwrap();
+    s
+}
+
+#[test]
+fn a_quick_shift_click_on_a_tab_groups_the_sheets() {
+    let mut h = crate::support::harness(four_sheets(), 6);
+    let west = tab_at(&h, "West");
+    quick_click(&mut h, west, Modifiers::SHIFT);
+    let d = h.state().session.active().unwrap();
+    assert_eq!(d.wb.selected_sheets(), vec![1, 2, 3]);
+    assert_eq!(d.wb.active_sheet(), 1, "the active sheet stays");
+}
+
+#[test]
+fn a_quick_shift_click_on_a_tab_while_pointing_spans_the_sheets() {
+    let mut s = four_sheets();
+    s.execute("sheet.activate", json!({"sheet": 0})).unwrap();
+    let mut h = crate::support::harness(s, 6);
+    h.input_mut().events.push(Event::Text("=SUM(".into()));
+    h.run_steps(3);
+    let east = tab_at(&h, "East");
+    quick_click(&mut h, east, Modifiers::NONE);
+    let west = tab_at(&h, "West");
+    quick_click(&mut h, west, Modifiers::SHIFT);
+    assert!(!h.state().session.active().unwrap().wb.is_grouped());
+    assert_eq!(h.state().editor.as_ref().map(|e| e.point_span), Some(Some((1, 3))));
+}
