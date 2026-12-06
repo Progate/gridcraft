@@ -100,7 +100,13 @@ pub fn set_marked_final(wb: &mut Workbook, on: bool) {
         }
         None if empty => {}
         None => {
-            p.parts.push(PreservedPart { name: PART.into(), content_type: CT_CUSTOM.into(), data: xml.into_bytes().into(), rels: vec![] });
+            p.parts.push(PreservedPart {
+                name: PART.into(),
+                content_type: CT_CUSTOM.into(),
+                data: xml.into_bytes().into(),
+                rels: vec![],
+                ..Default::default()
+            });
             p.package_rels.push(PreservedRel { id: "rIdCustom".into(), rel_type: REL_CUSTOM.into(), target: PART.into(), external: false });
         }
     }
@@ -137,7 +143,13 @@ mod tests {
         );
         wb.preserved = Some(Arc::new(Preserved {
             package_rels: vec![PreservedRel { id: "rId4".into(), rel_type: REL_CUSTOM.into(), target: PART.into(), external: false }],
-            parts: vec![PreservedPart { name: PART.into(), content_type: CT_CUSTOM.into(), data: xml.into_bytes().into(), rels: vec![] }],
+            parts: vec![PreservedPart {
+                name: PART.into(),
+                content_type: CT_CUSTOM.into(),
+                data: xml.into_bytes().into(),
+                rels: vec![],
+                ..Default::default()
+            }],
             ..Default::default()
         }));
         set_marked_final(&mut wb, true);

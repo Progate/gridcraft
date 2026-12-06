@@ -107,7 +107,7 @@ pub(super) fn subtotal(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, co
     let names = fields(d);
     let l = ui.label(lang.tr("Subtotal|At each change in:"));
     let group = d.values.get("groupBy").and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-    craft_ui::ComboBox::from_id_salt("subtotal_group_by")
+    egui::ComboBox::from_id_salt("subtotal_group_by")
         .selected_text(names.get(group).cloned().unwrap_or_default())
         .width(width)
         .show_ui(ui, |ui| {
@@ -123,7 +123,7 @@ pub(super) fn subtotal(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, co
     let l = ui.label(lang.tr("Subtotal|Use function:"));
     let cur = d.values.get("function").and_then(Json::as_str).unwrap_or("sum").to_string();
     let selected = FUNCTIONS.iter().find(|(v, _)| v.eq_ignore_ascii_case(&cur)).map_or("", |(_, label)| lang.tr(label));
-    craft_ui::ComboBox::from_id_salt("subtotal_function")
+    egui::ComboBox::from_id_salt("subtotal_function")
         .selected_text(selected)
         .width(width)
         .show_ui(ui, |ui| {

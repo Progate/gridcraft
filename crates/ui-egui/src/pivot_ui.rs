@@ -250,7 +250,7 @@ pub fn menu(app: &mut SheetApp, ui: &mut Ui, was_open: bool) {
             if m.fields.len() > 1 {
                 ui.horizontal(|ui| {
                     ui.label(lang.tr("Select field:"));
-                    craft_ui::ComboBox::from_id_salt("pivot_menu_field").selected_text(m.field.clone()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("pivot_menu_field").selected_text(m.field.clone()).show_ui(ui, |ui| {
                         for f in &m.fields {
                             if ui.selectable_label(*f == m.field, f).clicked() {
                                 field_change = Some(f.clone());

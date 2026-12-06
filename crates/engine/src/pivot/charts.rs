@@ -1,5 +1,5 @@
 use super::output::Output;
-use super::{CellRef, Chart, Series, Workbook, quote_sheet};
+use super::{CellRef, Chart, PivotLookup, Series, Workbook, quote_sheet};
 
 // ---------------------------------------------------------------- PivotCharts
 
@@ -82,6 +82,8 @@ pub fn chart_series(sheet: &str, origin: CellRef, out: &Output) -> Vec<Series> {
                 smooth: false,
                 trendlines: Vec::new(),
                 subtotals: Vec::new(),
+                number_format: None,
+                innermost_categories: false,
             })
         })
         .collect()
@@ -119,6 +121,7 @@ pub fn clear_output(wb: &mut Workbook, sheet: usize, idx: usize) {
     shm.take_cells(r);
     if let Some(p) = shm.pivots.get_mut(idx) {
         p.last_range = None;
+        p.data_index = PivotLookup::default();
     }
 }
 
@@ -137,6 +140,7 @@ mod tests {
             chart_cols: (1..1000).map(|c| (c, format!("S{c}"))).collect(),
             label_col: Some(0),
             buttons: vec![],
+            data: vec![],
         };
         assert_eq!(chart_series("Sheet1", CellRef::new(0, 0), &out).len(), MAX_CHART_SERIES);
     }

@@ -48,7 +48,7 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
         "Alignment" => alignment_tab(app, ui, d, &mut st),
         "Font" if dxf => dxf_font(app, ui, &mut st),
         "Font" => {
-            craft_ui::ComboBox::from_label(lang.tr("Font")).selected_text(st.font.name.clone()).show_ui(ui, |ui| {
+            egui::ComboBox::from_label(lang.tr("Font")).selected_text(st.font.name.clone()).show_ui(ui, |ui| {
                 for f in crate::fonts::families() {
                     ui.selectable_value(&mut st.font.name, f.clone(), f.clone());
                 }
@@ -391,7 +391,7 @@ fn number_tab(
                             ui.horizontal(|ui| {
                                 let l = ui.label(lang.tr("Calendar type:"));
                                 let shown = lang.tr(if o.era { "Japanese Era" } else { "Gregorian" });
-                                craft_ui::ComboBox::from_id_salt("nfCalendar")
+                                egui::ComboBox::from_id_salt("nfCalendar")
                                     .selected_text(shown)
                                     .show_ui(ui, |ui| {
                                         for (era, name) in [(false, "Gregorian"), (true, "Japanese Era")] {
@@ -478,7 +478,7 @@ fn symbol_combo(ui: &mut egui::Ui, lang: crate::i18n::Language, symbol: &mut usi
     ui.horizontal(|ui| {
         let l = ui.label(lang.tr("Symbol:"));
         let shown = lang.tr(number::SYMBOLS.get(*symbol).map_or("", |(n, _)| *n));
-        craft_ui::ComboBox::from_id_salt("nfSymbol")
+        egui::ComboBox::from_id_salt("nfSymbol")
             .width(180.0)
             .selected_text(shown)
             .show_ui(ui, |ui| {
@@ -519,7 +519,7 @@ fn alignment_tab(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, st: &mut gri
             ];
             let l = ui.label(lang.tr("Horizontal:"));
             let shown = h_names.iter().find(|(h, _)| *h == st.align.h).map_or("", |(_, n)| lang.tr(n));
-            craft_ui::ComboBox::from_id_salt("alignH")
+            egui::ComboBox::from_id_salt("alignH")
                 .width(200.0)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
@@ -554,7 +554,7 @@ fn alignment_tab(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, st: &mut gri
             ];
             let l = ui.label(lang.tr("Vertical:"));
             let shown = v_names.iter().find(|(v, _)| *v == st.align.v).map_or("", |(_, n)| lang.tr(n));
-            craft_ui::ComboBox::from_id_salt("alignV")
+            egui::ComboBox::from_id_salt("alignV")
                 .width(200.0)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
@@ -577,7 +577,7 @@ fn alignment_tab(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, st: &mut gri
                 [(ReadingOrder::Context, "Context"), (ReadingOrder::LeftToRight, "Left to right"), (ReadingOrder::RightToLeft, "Right to left")];
             let cur = st.align.reading_order.unwrap_or_default();
             let shown = orders.iter().find(|(o, _)| *o == cur).map_or("", |(_, n)| lang.tr(n));
-            craft_ui::ComboBox::from_id_salt("alignDir")
+            egui::ComboBox::from_id_salt("alignDir")
                 .width(200.0)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {

@@ -25,8 +25,11 @@ use serde::{Deserialize, Serialize};
 
 pub use axis::{Scale, format_number, nice_scale};
 pub use raster::rasterize;
-pub use render::{Swatch, element_at, element_rect, field_button_at, legend_entries, point_at, render, supports_trendline, title_text};
-pub use resolve::{default_palette, pivot_field_buttons, resolve, series_color, series_plot_kind};
+pub use render::{
+    ChartLabels, Swatch, element_at, element_rect, field_button_at, legend_entries, legend_entries_with, point_at, render, render_with_labels,
+    supports_trendline, title_text,
+};
+pub use resolve::{default_palette, has_volatile_series, pivot_field_buttons, resolve, series_color};
 pub use sparkline::{SparkPoints, render_sparkline, render_sparkline_points};
 
 /// Straight (non-premultiplied) RGBA colour.
@@ -204,7 +207,9 @@ pub struct SeriesData {
     /// Bubble sizes.
     pub sizes: Option<Vec<Option<f64>>>,
     pub color: Rgba,
-    /// Per-series kind (combo charts).
+    /// The kind this series is drawn as. `resolve` sets it from `Chart::series_kind`. `render`
+    /// reads it for every series of a vertical cartesian or scatter chart, so a hand-built
+    /// `ChartData` sets it too (`SeriesData::default()` gives `ColumnClustered`).
     pub kind: ChartKind,
     /// Plotted against the secondary (right) value axis.
     pub secondary: bool,

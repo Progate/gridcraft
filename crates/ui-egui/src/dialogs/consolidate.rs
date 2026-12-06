@@ -116,7 +116,7 @@ pub(super) fn consolidate(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog,
     let l = ui.label(lang.tr("Consolidate|Function:"));
     let cur = d.values.get("function").and_then(Json::as_str).unwrap_or("sum").to_string();
     let selected = FUNCTIONS.iter().find(|(v, _)| v.eq_ignore_ascii_case(&cur)).map_or("", |(_, label)| lang.tr(label));
-    craft_ui::ComboBox::from_id_salt("consolidate_function")
+    egui::ComboBox::from_id_salt("consolidate_function")
         .selected_text(selected)
         .width(width)
         .show_ui(ui, |ui| {

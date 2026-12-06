@@ -6,6 +6,7 @@ use super::cond_format_rules::manage_rules;
 use super::data::{advanced_filter_form, data_validation_form, remove_duplicates_form, remove_duplicates_message, sort};
 use super::find::{find, go_to};
 use super::format_cells::format_cells;
+use super::function_arguments::function_arguments;
 use super::insert_function::insert_function;
 use super::names::{name_manager, paste_name};
 use super::page_setup::page_setup;
@@ -111,6 +112,16 @@ pub fn build_params(d: &Dialog) -> Json {
                 m.remove("unchecked");
             }
         }
+        "fromClipboard" => {
+            let delimiter = match d.values.get("separator").and_then(Json::as_str) {
+                Some("semicolon") => ";",
+                Some("tab") => "\t",
+                Some("space") => " ",
+                Some("other") => d.values.get("other").and_then(Json::as_str).unwrap_or_default(),
+                _ => ",",
+            };
+            v = json!({ "text": d.values.get("text"), "delimiter": delimiter, "at": d.values.get("at"), "typing": "cells" });
+        }
         "protectSheet" | "protectWorkbook" | "newEditRange" | "modifyEditRange" | "confirmPassword" => super::protection::params(d, &mut v),
         "newFormattingRule" => v = super::cf_rule::params(d),
         "cfQuick" => {
@@ -160,6 +171,27 @@ pub fn build_params(d: &Dialog) -> Json {
     v
 }
 
+fn command_error(app: &mut SheetApp, d: &mut Dialog, e: String) {
+    if d.name == "analysisToolPak" && e.contains(gridcraft_engine::cmd::analysis::OVERWRITE_ERROR) {
+        // Data Analysis asks before replacing data in its output range.
+        d.values.insert("askOverwrite".into(), json!(true));
+    } else if d.name == "openPassword" && e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) {
+        // The decryption password opened an encrypted, reserved workbook; ask for the modify password.
+        let mut params = Json::Object(d.values.clone());
+        params["modify"] = json!(true);
+        if let Some(next) = Dialog::open(app, "openPassword", params) {
+            *d = Dialog { back: d.back.take(), ..next };
+        }
+    } else if d.name == "openPassword" {
+        // A wrong password: say so, clear the field and stay open for another try.
+        let field = if d.values.contains_key("modifyPassword") { "modifyPassword" } else { "password" };
+        d.values.insert(field.into(), json!(""));
+        app.message = Some((d.title.clone(), crate::clean_error(&e)));
+    } else {
+        app.message = Some((d.title.clone(), crate::clean_error(&e)));
+    }
+}
+
 /// Takes and draws the active dialog, dispatches its body by name, consumes picture-inbox results, runs OK/confirm commands, handles Esc/close and restores the back-dialog stack.
 #[allow(clippy::cognitive_complexity)] // One dispatch over every dialog by name; each arm is a single call.
 pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
@@ -190,7 +222,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "formatCells" | "newFormattingRule" => 560.0,
         "manageRules" => 660.0,
         "about" => 820.0,
-        "insertFunction" | "commandSearch" | "nameManager" | "journal" | "agents" | "equation" => 520.0,
+        "insertFunction" | "functionArguments" | "commandSearch" | "nameManager" | "journal" | "agents" | "equation" => 520.0,
         "macros" => 480.0,
         "recommendedCharts" => 600.0,
         "comboChart" => 480.0,
@@ -224,6 +256,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "advancedFilter" => window.default_height(0.0),
         _ => window,
     };
+    let window = super::sort_dialog::window(window, &d.name, ctx, app.ui.language);
     let (window, collapsed) = place_window(app, ctx, &mut d, window, window_id);
     let shown = window.show(ctx, |ui| {
             if let Some(key) = &collapsed {
@@ -239,6 +272,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "pageSetup" => page_setup(app, ui, &mut d, &mut confirm, &mut open),
                 "advancedFilter" => advanced_filter_form(app, ui, &mut d, &mut confirm, &mut open),
                 "insertFunction" => insert_function(app, ui, &mut d, &mut confirm),
+                "functionArguments" => function_arguments(app, ui, &mut d, &mut confirm, &mut open),
                 "find" => find(app, ui, &mut d),
                 "goTo" => go_to(app, ui, &mut d, &mut confirm),
                 "zoom" => zoom(ui, &mut d, &mut confirm, &mut open),
@@ -422,6 +456,24 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                         }
                     });
                 }
+                "saveLoss" => {
+                    let lang = app.ui.language;
+                    let pending = d.pending_save();
+                    for loss in pending.iter().flat_map(|p| p.losses.messages()) {
+                        ui.add(egui::Label::new(loss).wrap());
+                    }
+                    ui.horizontal(|ui| {
+                        for (label, answer) in [
+                            ("Cancel", crate::SaveLossAnswer::Cancel),
+                            ("Save Anyway", crate::SaveLossAnswer::Anyway),
+                            ("Save as GridCraft Workbook…", crate::SaveLossAnswer::Json),
+                        ] {
+                            if ui.button(lang.tr(label)).clicked() && pending.clone().is_none_or(|p| app.answer_save_loss(answer, p, ui.ctx())) {
+                                open = false;
+                            }
+                        }
+                    });
+                }
                 "start" => {
                     ui.heading(crate::i18n::current(ui.ctx()).tr("Start a new workbook"));
                     ui.horizontal_wrapped(|ui| {
@@ -472,12 +524,13 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
             open_url(&u);
         }
     }
-    if ctx.input(|i| i.key_pressed(Key::Escape)) || !win_open {
+    if crate::framework::escape_pressed(ctx) || !win_open {
         // In Solver Options, Escape (or closing the window) cancels the options only.
         if in_solver_options(&d) {
             cancel_solver_options(&mut d);
         } else {
             open = false;
+            super::function_arguments::closed(app, &d);
         }
     }
     if confirm && d.name == "insertPicture" && d.picture_target != app.view_key() {
@@ -541,16 +594,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     app.after_open(path.as_deref(), &r);
                 }
             }
-            // Data Analysis asks before replacing data in its output range.
-            Err(e) if d.name == "analysisToolPak" && e.contains(gridcraft_engine::cmd::analysis::OVERWRITE_ERROR) => {
-                d.values.insert("askOverwrite".into(), json!(true));
-            }
-            // A wrong password: say so, clear the field and stay open for another try.
-            Err(e) if d.name == "openPassword" => {
-                d.values.insert("password".into(), json!(""));
-                app.message = Some((d.title.clone(), crate::clean_error(&e)));
-            }
-            Err(e) => app.message = Some((d.title.clone(), crate::clean_error(&e))),
+            Err(e) => command_error(app, &mut d, e),
         }
     } else if confirm {
         open = false;
@@ -622,7 +666,13 @@ pub(super) fn open_confirmed_link(app: &mut SheetApp, d: &Dialog) -> Result<(), 
     r
 }
 
+/// Draws the standard OK and Cancel button row, consuming unmodified Enter on confirmation (#2189).
 pub(super) fn ok_cancel(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool) {
+    ok_cancel_enabled(ui, confirm, open, true);
+}
+
+/// Like [`ok_cancel`], but OK (and Enter) do nothing while `enabled` is false.
+pub(super) fn ok_cancel_enabled(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled: bool) {
     ui.add_space(8.0);
     // A row as tall as the buttons: a right-to-left layout straight in the window takes all the
     // height it is offered, which stretched every form dialog to the screen's height.
@@ -630,14 +680,17 @@ pub(super) fn ok_cancel(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool) 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let lang = crate::i18n::current(ui.ctx());
             let t = crate::theme::Tokens::get(ui.ctx());
-            let ok = ui.add(egui::Button::new(egui::RichText::new(format!("   {}   ", lang.tr("OK"))).color(t.on_accent)).fill(t.accent));
-            if ok.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+            let ok =
+                ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(format!("   {}   ", lang.tr("OK"))).color(t.on_accent)).fill(t.accent));
+            // Consume Enter so a newly opened error message cannot dismiss itself (#2189).
+            let enter = enabled && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            if enabled && (ok.clicked() || enter) {
                 *confirm = true;
             }
             if ui.button(format!(" {} ", lang.tr("Cancel"))).clicked() {
                 *open = false;
             }
-        })
+        });
     });
 }
 
@@ -728,7 +781,7 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                         };
                         take_first_focus(d, &r);
                         if r.changed() {
-                            d.values.insert(key.into(), json!(s));
+                            d.set_value(key, json!(s));
                         }
                         if let Some(pick) = d.pick.as_mut().filter(|pick| pick.key == key) {
                             track_pick(pick, &r, r.changed());
@@ -778,7 +831,7 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
                         if matches!(d.name.as_str(), "dataValidation" | "pivotValueSettings" | "cfQuick") || (d.name == "pageSetup" && key == "paper")
                         {
                             let selected = options.iter().find(|(val, _)| *val == cur).map(|(_, text)| lang.tr(text)).unwrap_or("");
-                            craft_ui::ComboBox::from_id_salt((d.name.clone(), key))
+                            egui::ComboBox::from_id_salt((d.name.clone(), key))
                                 .selected_text(selected)
                                 .width(300.0)
                                 .show_ui(ui, |ui| {

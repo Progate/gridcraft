@@ -115,7 +115,7 @@ pub(super) fn manage_rules(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
             Some(i) if i == active => lang.tr("This Worksheet").to_string(),
             Some(i) => sheet_names.get(i).cloned().unwrap_or_default(),
         };
-        craft_ui::ComboBox::from_id_salt("cfManagerScope")
+        egui::ComboBox::from_id_salt("cfManagerScope")
             .selected_text(shown)
             .width(200.0)
             .show_ui(ui, |ui| {

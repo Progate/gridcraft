@@ -102,8 +102,8 @@ fn combo_groups_follow_excels_order_per_axis() {
     assert!(xml.contains("<c:areaChart><c:grouping val=\"stacked\"/>"));
     let (back, _) = read_xlsx(&bytes).unwrap();
     let got: Vec<(Option<ChartKind>, bool)> = back.sheets[0].charts[0].series.iter().map(|x| (x.kind, x.secondary)).collect();
-    // Series come back in the order of their groups.
-    assert_eq!(got, [(Some(ChartKind::ColumnClustered), false), (Some(ChartKind::Line), false), (Some(ChartKind::AreaStacked), true)]);
+    // Series come back in their own order (`c:order`), whatever order their groups are in.
+    assert_eq!(got, [(Some(ChartKind::Line), false), (Some(ChartKind::ColumnClustered), false), (Some(ChartKind::AreaStacked), true)]);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn the_axis_crossing_at_the_maximum_marks_the_secondary_group_wherever_it_sits()
         ser(0),
         ser(1)
     );
-    let ch = read_chart(&parse(xml.as_bytes()).unwrap()).unwrap();
+    let ch = read_chart(&parse(xml.as_bytes()).unwrap()).unwrap().0;
     let got: Vec<bool> = ch.series.iter().map(|x| x.secondary).collect();
     assert_eq!(got, [true, false]);
 }

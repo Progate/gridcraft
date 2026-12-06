@@ -26,6 +26,8 @@ mod api;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod host;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+mod host_save;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod hostmode;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod prefs;

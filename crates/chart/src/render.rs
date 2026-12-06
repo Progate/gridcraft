@@ -20,9 +20,9 @@ mod trend;
 
 use cartesian::{cartesian, scatter};
 use frame::{Bx, axis_titles, chart_title};
-use kinds::{box_whisker, doughnut, funnel, histogram, pie, radar, stock, treemap, waterfall};
+use kinds::{box_whisker, doughnut, funnel, histogram, pareto, pie, radar, stock, treemap, waterfall};
 use legend::draw_legend;
-pub use legend::{Swatch, legend_entries};
+pub use legend::{ChartLabels, Swatch, legend_entries, legend_entries_with};
 pub use trend::supports_trendline;
 
 pub(crate) const TEXT: Rgba = [0x59, 0x59, 0x59, 0xFF];
@@ -40,9 +40,9 @@ const AXIS_TITLE_SIZE: f32 = 10.0;
 /// Most categories drawn by category-axis charts.
 const MAX_CATS: usize = 20_000;
 /// Lines with more points than this are decimated (min/max per pixel column).
-const MAX_LINE_PTS: usize = 2000;
+pub(crate) const MAX_LINE_PTS: usize = 2000;
 /// Most markers per series (after de-duplicating by pixel).
-const MAX_MARKERS: usize = 5000;
+pub(crate) const MAX_MARKERS: usize = 5000;
 /// Data labels are skipped when a series has more points than this.
 const MAX_LABELS: usize = 200;
 /// Columns and bars narrower than this (in pixels) are merged per pixel column into one rectangle.
@@ -182,13 +182,20 @@ pub(crate) fn sanitize(d: &ChartData) -> ChartData {
             .series
             .iter()
             .take(MAX_SERIES)
-            .map(|s| SeriesData {
+            .enumerate()
+            .map(|(i, s)| SeriesData {
                 name: s.name.clone(),
                 values: sanitize_vals(&s.values),
                 x: s.x.as_deref().map(sanitize_vals),
                 sizes: s.sizes.as_deref().map(sanitize_vals),
                 color: s.color,
-                kind: s.kind,
+                // `resolve` gives each series the kind it is drawn as (`Chart::series_kind`); a
+                // caller's combo kind is drawn as a combo's defaults: a column first, then lines.
+                kind: match s.kind {
+                    ChartKind::Combo if i == 0 => ChartKind::ColumnClustered,
+                    ChartKind::Combo => ChartKind::Line,
+                    k => k,
+                },
                 secondary: s.secondary,
                 smooth: s.smooth,
                 trendlines: s.trendlines.iter().take(MAX_TRENDLINES).cloned().collect(),
@@ -217,7 +224,8 @@ fn needs_sanitizing(d: &ChartData) -> bool {
         || d.series.len() > MAX_SERIES
         || d.series.iter().any(|s| {
             trendlines += s.trendlines.len();
-            long(s.values.len())
+            s.kind == ChartKind::Combo
+                || long(s.values.len())
                 || !s.values.iter().all(is_clean)
                 || s.x.as_ref().is_some_and(|x| long(x.len()) || !x.iter().all(is_clean))
                 || s.sizes.as_ref().is_some_and(|x| long(x.len()) || !x.iter().all(is_clean))
@@ -258,33 +266,38 @@ pub fn title_text(chart: &Chart, data: &ChartData) -> Option<String> {
 
 /// Lays out and draws a chart into a `w`×`h` box at the origin. Empty for a degenerate box.
 pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) -> Vec<Prim> {
-    layout(chart, data, w, h, m).map(|ctx| finalize(ctx.out, w, h)).unwrap_or_default()
+    render_with_labels(chart, data, w, h, m, &ChartLabels::default())
+}
+
+/// [`render`] with interface strings supplied by the UI.
+pub fn render_with_labels(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, labels: &ChartLabels<'_>) -> Vec<Prim> {
+    layout(chart, data, w, h, m, labels).map(|ctx| finalize(ctx.out, w, h)).unwrap_or_default()
 }
 
 /// The title or axis title drawn under `(x, y)` (in the coordinates of [`render`]'s box), which a
 /// click selects as Excel does.
 pub fn element_at(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, x: f32, y: f32) -> Option<ChartElement> {
-    let ctx = layout(chart, data, w, h, m)?;
+    let ctx = layout(chart, data, w, h, m, &ChartLabels::default())?;
     ctx.elements.iter().rev().find(|(_, [ex, ey, ew, eh])| x >= *ex && x <= ex + ew && y >= *ey && y <= ey + eh).map(|(e, _)| *e)
 }
 
 /// Where `element` is drawn as `[x, y, w, h]` in [`render`]'s box, `None` when the chart doesn't show it.
 pub fn element_rect(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, element: ChartElement) -> Option<[f32; 4]> {
-    let ctx = layout(chart, data, w, h, m)?;
+    let ctx = layout(chart, data, w, h, m, &ChartLabels::default())?;
     ctx.elements.iter().find(|(e, _)| *e == element).map(|(_, r)| *r)
 }
 
 /// The data point drawn under `(x, y)` (in the coordinates of [`render`]'s box) as (series,
 /// point), for kinds whose points can be picked one by one (waterfall); `None` elsewhere.
 pub fn point_at(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, x: f32, y: f32) -> Option<(usize, usize)> {
-    let ctx = layout(chart, data, w, h, m)?;
+    let ctx = layout(chart, data, w, h, m, &ChartLabels::default())?;
     ctx.points.iter().rev().find(|(_, _, [px, py, pw, ph])| x >= *px && x <= px + pw && y >= *py && y <= py + ph).map(|(s, j, _)| (*s, *j))
 }
 
 /// The PivotChart field button drawn under `(x, y)` (in the coordinates of [`render`]'s box), as
 /// (kind, index among the buttons of its kind).
 pub fn field_button_at(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure, x: f32, y: f32) -> Option<(FieldButtonKind, usize)> {
-    let ctx = layout(chart, data, w, h, m)?;
+    let ctx = layout(chart, data, w, h, m, &ChartLabels::default())?;
     ctx.buttons.iter().rev().find(|(_, _, [bx, by, bw, bh])| x >= *bx && x <= bx + bw && y >= *by && y <= by + bh).map(|(k, i, _)| (*k, *i))
 }
 
@@ -340,7 +353,7 @@ fn field_button_row(ctx: &mut Ctx, b: &crate::PivotButtons, kinds: &[FieldButton
     }
 }
 
-fn layout<'a>(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &'a dyn Measure) -> Option<Ctx<'a>> {
+fn layout<'a>(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &'a dyn Measure, labels: &ChartLabels<'_>) -> Option<Ctx<'a>> {
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
         return None;
     }
@@ -392,7 +405,7 @@ fn layout<'a>(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &'a dyn Measur
         }
         area.h -= bh + 3.0;
     }
-    let entries = legend_entries(chart, &data);
+    let entries = legend_entries_with(chart, &data, labels);
     if !entries.is_empty() && area.ok() {
         area = draw_legend(&mut ctx, &entries, chart.legend, area);
     }
@@ -420,6 +433,7 @@ fn draw_kind(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx) {
                 BarClustered | BarStacked | BarStacked100 => cartesian(ctx, chart, data, area, true),
                 Scatter | ScatterLines | Bubble => scatter(ctx, chart, data, area),
                 Histogram => histogram(ctx, chart, data, area),
+                Pareto => pareto(ctx, chart, data, area),
                 Waterfall => waterfall(ctx, chart, data, area),
                 BoxWhisker => box_whisker(ctx, chart, data, area),
                 Stock => stock(ctx, chart, data, area),

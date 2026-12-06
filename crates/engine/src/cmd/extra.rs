@@ -24,13 +24,13 @@ mod window;
 pub(crate) use cells::is_checkbox_cell;
 use cells::{background, checkbox, draw_border, new_cell_style, recently_used, theme_colors, theme_fonts, toggle_checkbox, use_in_formula};
 pub use chart::{LayoutLabels, QuickLayout, has_axes, quick_layouts, select_data_preview};
-use chart::{add_element, change_colors, format_data_labels, format_series, move_chart, quick_layout, select_data, set_as_total};
+use chart::{add_element, change_colors, format_data_labels, format_series, move_chart, quick_layout, select_data, set_as_total, set_values_range};
 use data::{from_csv, from_table_range, queries, table_resize};
 use objects::{align, arrange, rotate, selection_pane, shape_fill, shape_outline};
 pub(crate) use scripts::has_scripts;
 use scripts::{all_scripts, delete_script, new_script, record, run_script, stop_action, trust_scripts};
 use window::{arrange_all, custom_views, hide_window, new_window, ruler, set_view, switch_windows, unhide_window, watch_window};
-pub(crate) use window::{keep_view_modes, keep_watch_list, migrate_watch_name, window_param};
+pub(crate) use window::{keep_page_breaks, keep_view_modes, keep_watch_list, migrate_watch_name, window_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -70,6 +70,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "{chart?, range?: \"Sheet1!A1:D7\", byRows?: bool (series in rows; a new range keeps the chart's current orientation unless given; alone, switches row/column on the current range), categories?: \"Sheet1!A2:A7\" (Horizontal (Category) Axis Labels for every series; \"\" clears), removeSeries?: [index…]}",
             has_doc,
             select_data
+        ),
+        // Dragging a corner of a selected chart's values outline on the sheet (#4389).
+        cmd!(
+            "chart.setValuesRange",
+            "Resize Chart Data",
+            [],
+            None,
+            "{chart?, range: \"B2:C9\" (the block every series' values come from, one column or row per series, on the data's sheet; names and category labels that line up follow it, series keep their formatting)}",
+            has_doc,
+            set_values_range
         ),
         cmd!(
             "chart.changeType",
@@ -232,7 +242,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "From Text/CSV",
             ["Data", "Get & Transform Data"],
             None,
-            "{path | name+base64 | text, encoding?: auto|932|65001|1252 (File Origin: Shift-JIS, UTF-8, Windows-1252; default detects), delimiter?: auto|comma|tab|semicolon|space|one character, detect?: first200|all|none (Data Type Detection for the automatic columns; none keeps them as text), columns?: [type | {type} | null by position], types?: {header name: type} (each column's type as Power Query's header menu sets it: auto|text|integer|decimal|date|datetime|time|boolean|skip; text keeps `0101`, skip leaves the column out), sheet?: name (default: the file name), table?: name (default: the file name), prompt?: true (the preview dialog)} → loads into a new sheet of this workbook as a table → {sheet, table, rows, cols, encoding, delimiter}",
+            "{path | name+base64 | text, encoding?: auto|932|65001|1252 (File Origin: Shift-JIS, UTF-8, Windows-1252; default detects), delimiter?: auto|comma|tab|semicolon|space|one character, detect?: first200|all|none (Data Type Detection for the automatic columns; none keeps them as text), columns?: [type | {type} | null by position], types?: {header name: type} (each column's type as Power Query's header menu sets it: auto|text|integer|decimal|date|datetime|time|boolean|skip; text keeps `0101`, skip leaves the column out), sheet?: name (default: the file name), table?: name (default: the file name), prompt?: true (the preview dialog), at?: cell, `Sheet!`-qualified or on the active sheet} → loads into a new sheet of this workbook as a table → {sheet, table, rows, cols, encoding, delimiter}; with `at` pastes the columns there instead (no table; one-character delimiter), keeping the number formats the reader gives dates, percents and currency; `typing: cells` (text from the clipboard) reads each field on its own instead of typing whole columns; a JSON array of objects is read as records",
             has_doc,
             from_csv
         ),

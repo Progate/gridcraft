@@ -32,7 +32,13 @@ fn pivot_category(id: &str) -> bool {
 pub(crate) fn subtypes(category: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match category {
         "column" => &[("column", "", "Clustered Column"), ("column", "stacked", "Stacked Column"), ("column", "stacked100", "100% Stacked Column")],
-        "line" => &[("line", "", "Line"), ("line", "stacked", "Stacked Line"), ("line", "markers", "Line with Markers")],
+        "line" => &[
+            ("line", "", "Line"),
+            ("line", "stacked", "Stacked Line"),
+            ("line", "stacked100", "100% Stacked Line"),
+            ("line", "markers", "Line with Markers"),
+            ("line", "stacked100Markers", "100% Stacked Line with Markers"),
+        ],
         "pie" => &[("pie", "", "Pie"), ("doughnut", "", "Doughnut")],
         "bar" => &[("bar", "", "Clustered Bar"), ("bar", "stacked", "Stacked Bar"), ("bar", "stacked100", "100% Stacked Bar")],
         "area" => &[("area", "", "Area"), ("area", "stacked", "Stacked Area"), ("area", "stacked100", "100% Stacked Area")],
@@ -41,7 +47,7 @@ pub(crate) fn subtypes(category: &str) -> &'static [(&'static str, &'static str,
         "radar" => &[("radar", "", "Radar")],
         "treemap" => &[("treemap", "", "Treemap")],
         "sunburst" => &[("sunburst", "", "Sunburst")],
-        "histogram" => &[("histogram", "", "Histogram")],
+        "histogram" => &[("histogram", "", "Histogram"), ("pareto", "", "Pareto")],
         "boxWhisker" => &[("boxWhisker", "", "Box & Whisker")],
         "waterfall" => &[("waterfall", "", "Waterfall")],
         "funnel" => &[("funnel", "", "Funnel")],
@@ -60,6 +66,7 @@ fn category_of(t: &str) -> &'static str {
     match t {
         "doughnut" => "pie",
         "bubble" => "scatter",
+        "pareto" => "histogram",
         _ => CATEGORIES.iter().find(|(id, _)| *id == t).map_or("column", |(id, _)| id),
     }
 }
@@ -190,7 +197,7 @@ fn insert_params(d: &Dialog) -> Json {
 
 fn chart_icon(t: &str) -> Icon {
     match t {
-        "column" | "bar" | "histogram" | "waterfall" | "funnel" | "boxWhisker" | "stock" => Icon::ChartBar,
+        "column" | "bar" | "histogram" | "pareto" | "waterfall" | "funnel" | "boxWhisker" | "stock" => Icon::ChartBar,
         "line" | "area" | "radar" | "combo" => Icon::ChartLine,
         "pie" | "doughnut" | "sunburst" => Icon::ChartPie,
         "scatter" | "bubble" => Icon::ChartScatter,
@@ -342,7 +349,7 @@ fn combo_rows(ui: &mut egui::Ui, d: &mut Dialog) {
                 ui.label(&name);
                 let (t, sub) = (row["type"].as_str().unwrap_or("").to_string(), row["subtype"].as_str().unwrap_or("").to_string());
                 let current = COMBO_TYPES.iter().find(|(k, s, _)| *k == t && *s == sub).map_or("", |c| c.2);
-                craft_ui::ComboBox::from_id_salt(("gridcraft.insert_combo_type", i)).width(160.0).selected_text(lang.tr(current)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("gridcraft.insert_combo_type", i)).width(160.0).selected_text(lang.tr(current)).show_ui(ui, |ui| {
                     for (k, s, label) in COMBO_TYPES {
                         if ui.selectable_label(current == label, lang.tr(label)).clicked() && current != label {
                             row["type"] = json!(k);
@@ -495,7 +502,7 @@ pub(super) fn combo_chart(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog,
             ui.label(&name);
             let (t, sub) = (row["type"].as_str().unwrap_or("").to_string(), row["subtype"].as_str().unwrap_or("").to_string());
             let current = COMBO_TYPES.iter().find(|(k, s, _)| *k == t && *s == sub).map_or("", |c| c.2);
-            craft_ui::ComboBox::from_id_salt(("gridcraft.combo_type", i)).width(170.0).selected_text(lang.tr(current)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt(("gridcraft.combo_type", i)).width(170.0).selected_text(lang.tr(current)).show_ui(ui, |ui| {
                 for (k, s, label) in COMBO_TYPES {
                     if ui.selectable_label(current == label, lang.tr(label)).clicked() {
                         row["type"] = json!(k);
@@ -552,7 +559,7 @@ pub(super) fn move_chart(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, 
             place = "object".into();
         }
         ui.add_enabled_ui(place == "object", |ui| {
-            craft_ui::ComboBox::from_id_salt("gridcraft.move_chart_sheet").width(200.0).selected_text(sheet.clone()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("gridcraft.move_chart_sheet").width(200.0).selected_text(sheet.clone()).show_ui(ui, |ui| {
                 for n in &sheets {
                     if ui.selectable_label(*n == sheet, n).clicked() {
                         sheet = n.clone();
