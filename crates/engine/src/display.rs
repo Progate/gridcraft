@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use gridcraft_core::{CellRef, RangeRef, Value};
 use gridcraft_model::{Sheet, Workbook};
-use gridcraft_numfmt::{Formatted, NumberFormat, format_value, format_value_full};
+use gridcraft_numfmt::{Formatted, NumberFormat, format_value};
 
 /// Parsed number formats are cached by code.
 pub(crate) fn parsed(code: &str) -> NumberFormat {
@@ -53,16 +53,12 @@ fn text_needs_quote_prefix(t: &str, sys: gridcraft_core::date::DateSystem, regio
     if t.is_empty() {
         return false;
     }
-    let first = t.chars().next();
+    let mut chars = t.chars();
+    let (first, second) = (chars.next(), chars.next());
     if matches!(first, Some('=' | '\'')) {
         return true;
     }
-    // A `+` or `-` entry that reads as a formula becomes one (`+5+4`, `-abc`); one that doesn't
-    // stays text (`--`, `+49 170 1234567`), as `input_to_cell` decides it.
-    if matches!(first, Some('+' | '-'))
-        && gridcraft_core::parse::starts_formula(t)
-        && crate::cmd::edit::parse_typed_formula(t).is_ok_and(|e| crate::cmd::edit::check_arg_counts(&e).is_ok())
-    {
+    if matches!(first, Some('+' | '-')) && second.is_some_and(|c| c.is_ascii_alphabetic() || c == '(') {
         return true;
     }
     !matches!(gridcraft_core::parse::parse_input_in(t, sys, region).value, Value::Text(ref x) if x.as_ref() == t)
@@ -133,8 +129,7 @@ pub fn formula_hidden(wb: &Workbook, sheet: &Sheet, c: CellRef) -> bool {
     wb.styles.get(sheet.style_id(at)).protection.hidden
 }
 
-/// The text a cell shows (General up to the 11-character cell width; the grid narrows General
-/// further to fit the column).
+/// The text a cell shows (full precision General; the grid narrows General to fit the column).
 pub fn cell_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     if sheet.show_formulas
         && let Some(f) = sheet.cell(c).and_then(|x| x.formula.as_ref())
@@ -142,41 +137,20 @@ pub fn cell_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     {
         return format!("={}", f.text);
     }
-    shown_text(wb, sheet, c)
+    value_text(wb, sheet, c)
 }
 
 /// A cell's value with its number format applied, independent of column width: no `#####`
-/// and no General narrowing (Save As CSV/Text writes this). Formulas give their result. A number
-/// shown as General (also through a coloured or sectioned General, or a Text format) is written
-/// as [`format_value_full`] writes it, never with an exponent: `&`'s 15 significant digits below
-/// 1E+15 (`124412140710`, not `1.24412E+11`), the shortest round-trip digits from 1E+15 (every
-/// integer below 1e16 exactly). Excel writes the cell display.
+/// and no General narrowing (Save As CSV/Text writes this). Formulas give their result.
 pub fn value_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
-    value_text_of(wb, sheet, c, &sheet.value(c))
-}
-
-/// [`value_text`] of a value given apart from the cell (a formula's result not yet stored),
-/// through the cell's number format.
-pub(crate) fn value_text_of(wb: &Workbook, sheet: &Sheet, c: CellRef, v: &Value) -> String {
-    let style = wb.styles.get(sheet.style_id(c));
-    with_fill_space(format_value_full(v, &parsed(style.num_fmt.as_str()), wb.date_system))
-}
-
-/// A cell's value through its number format, General at the 11-character cell width.
-fn shown_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
     let style = wb.styles.get(sheet.style_id(c));
     value_text_as(wb, &sheet.value(c), style.num_fmt.as_str())
 }
 
-/// A value through a format code given apart from a cell, as a cell shows it (General at the
-/// 11-character cell width). Print takes the code from the cell's effective look, which a
-/// conditional format can override.
+/// [`value_text`] for a value and a format code given apart from a cell (print takes the code
+/// from the cell's effective look, which a conditional format can override).
 pub fn value_text_as(wb: &Workbook, v: &Value, code: &str) -> String {
-    with_fill_space(format(v, code, wb))
-}
-
-/// The formatted text with a single space where a `*x` repeat fill would expand.
-fn with_fill_space(f: Formatted) -> String {
+    let f = format(v, code, wb);
     match f.fill {
         Some((_, pos)) => {
             let mut t = f.text;

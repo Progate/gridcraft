@@ -92,7 +92,7 @@ fn a_file_without_a_title_shows_the_automatic_one_for_one_series() {
     // titles a chart of one series with its name.
     let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:val><c:numRef><c:f>Data!$B$2:$B$3</c:f></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
     let root = crate::xml::parse(xml.as_bytes()).unwrap();
-    let c = crate::chart::read_chart(&root).unwrap().0;
+    let c = crate::chart::read_chart(&root).unwrap();
     assert!(c.auto_title && c.title.is_none());
 }
 

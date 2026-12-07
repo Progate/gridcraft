@@ -3,40 +3,11 @@ use super::{
     block, bool_param, edit, json, rewrite, shift_cell_features, str_param, target_range, target_sheet, with,
 };
 
-#[cfg(test)]
-pub(super) fn compiled() -> bool {
-    true
-}
-
 // ---------------------------------------------------------------- tables
 
-/// Whether `r`'s first row reads as headers, as Excel guesses for Create Table's "My table has
-/// headers": every cell of it holds text, and there is a row under it.
-fn first_row_is_header(sh: Option<&gridcraft_model::Sheet>, r: &RangeRef) -> bool {
-    sh.is_some_and(|sh| (r.start.col..=r.end.col).all(|c| sh.value(CellRef::new(r.start.row, c)).is_text()) && r.height() > 1)
-}
-
-/// `$A$1:$D$9`, as Excel's reference boxes show a range.
-fn absolute_a1(r: &RangeRef) -> String {
-    let abs = |c: CellRef| format!("${}${}", gridcraft_core::col_to_letters(c.col), c.row as u64 + 1);
-    if r.is_single() { abs(r.start) } else { format!("{}:{}", abs(r.start), abs(r.end)) }
-}
-
 pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
-    // Create Table's reference box reads `=$A$1:$D$9`, as Excel's does.
-    let typed = str_param(p, "range").and_then(|r| r.trim().strip_prefix('=')).map(|r| with(p, "range", json!(r)));
-    let p = typed.as_ref().unwrap_or(p);
     let r = block(s, p)?;
     let sheet = target_sheet(s, p)?;
-    // Insert ▸ Table, Ctrl+T and Ctrl+L ask first, in Excel's Create Table dialog: the range
-    // (the current region) and whether its first row holds headers.
-    if bool_param(p, "prompt") == Some(true) {
-        let d = s.doc()?;
-        let header = bool_param(p, "header").unwrap_or_else(|| first_row_is_header(d.wb.sheet(sheet), &r));
-        let range = format!("={}", absolute_a1(&r));
-        s.ui_requests.push(crate::UiRequest::Dialog("createTable".into(), json!({"range": range, "header": header})));
-        return Ok(json!({"range": range, "header": header}));
-    }
     let d = s.doc()?;
     if d.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| t.range.intersects(&r))) {
         return Err(EngineError::Other("A table can't overlap another table.".into()));
@@ -50,8 +21,13 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
     if r.count() > 50_000_000 {
         return Err(bad("insert.table", "range too large"));
     }
-    let header = bool_param(p, "header").unwrap_or_else(|| first_row_is_header(d.wb.sheet(sheet), &r));
-    let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| crate::tables::next_table_name(&d.wb));
+    let header = bool_param(p, "header").unwrap_or_else(|| {
+        let sh = d.wb.sheet(sheet);
+        sh.is_some_and(|sh| (r.start.col..=r.end.col).all(|c| sh.value(CellRef::new(r.start.row, c)).is_text()) && r.height() > 1)
+    });
+    let name = str_param(p, "name")
+        .map(str::to_string)
+        .unwrap_or_else(|| (1..).map(|n| format!("Table{n}")).find(|n| d.wb.table(n).is_none()).unwrap_or_else(|| "Table".into()));
     if !valid_table_name(&name) {
         return Err(EngineError::Other("The name that you entered is not valid.".into()));
     }
@@ -67,16 +43,15 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let style = str_param(p, "style").unwrap_or("TableStyleMedium2").to_string();
     let id = d.wb.next_object_id();
-    let generated: Vec<String> = (1..=r.width() as usize).map(|n| crate::tables::generated_column_name(&d.wb, n)).collect();
     edit(s, |cx| {
-        // Without a header row, insert one with generic names (`Column1`, Japanese `列1`).
+        // Without a header row, insert one with generic names.
         let r = if header {
             r
         } else {
             let sh = cx.sheet_mut(sheet)?;
             // The header row pushes the data down one row: never off the end of the sheet.
             let last = RangeRef::new(CellRef::new(MAX_ROWS - 1, r.start.col), CellRef::new(MAX_ROWS - 1, r.end.col));
-            if sh.cells.iter_range(last).any(|(_, x)| x.has_content()) {
+            if sh.cells.iter_range(last).any(|(_, x)| x.formula.is_some() || !x.value.is_empty()) {
                 return Err(EngineError::Other("To prevent possible loss of data, cells can't be pushed off the end of the worksheet.".into()));
             }
             sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.start.row, 1);
@@ -88,18 +63,11 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             rewrite(cx, &name, &e)?;
             let sh = cx.sheet_mut(sheet)?;
             for (i, c) in (r.start.col..=r.end.col).enumerate() {
-                sh.set_value(CellRef::new(r.start.row, c), gridcraft_core::Value::text(generated.get(i).map_or("", String::as_str)));
+                sh.set_value(CellRef::new(r.start.row, c), gridcraft_core::Value::text(format!("Column{}", i + 1)));
             }
             cx.structural = true;
             RangeRef::new(r.start, CellRef::new((r.end.row + 1).min(MAX_ROWS - 1), r.end.col))
         };
-        let sh = cx.sheet_mut(sheet)?;
-        // As in Excel, the table unmerges the merged cells it covers: a table can't hold them.
-        let merged = sh.merges.len();
-        sh.merges.retain(|m| !m.intersects(&r));
-        if sh.merges.len() != merged {
-            cx.structural = true;
-        }
         let sh = cx.sheet_mut(sheet)?;
         let mut names: Vec<String> = Vec::new();
         // Lower-case names taken, and the next suffix for each header, so that thousands of equal
@@ -109,7 +77,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
         for c in r.start.col..=r.end.col {
             let mut n = sh.value(CellRef::new(r.start.row, c)).display();
             if n.is_empty() {
-                n = generated.get((c - r.start.col) as usize).cloned().unwrap_or_default();
+                n = format!("Column{}", c - r.start.col + 1);
             }
             let base = n.clone();
             let key = base.to_ascii_lowercase();
@@ -132,15 +100,7 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             totals_row: false,
             columns: names
                 .into_iter()
-                .map(|n| TableColumn {
-                    name: n,
-                    totals: TotalsFn::None,
-                    totals_label: None,
-                    formula: None,
-                    unique_name: None,
-                    query_field_id: None,
-                    xml: None,
-                })
+                .map(|n| TableColumn { name: n, totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None })
                 .collect(),
             style,
             banded_rows: true,
@@ -151,7 +111,6 @@ pub(super) fn insert_table(s: &mut Session, p: &Json) -> Result<Json> {
             filter: vec![],
             table_type: None,
             connection_id: None,
-            query_table: None,
         });
         cx.structural = true;
         Ok(json!({"table": name, "range": r.a1()}))
@@ -191,15 +150,8 @@ fn find_table(s: &Session, p: &Json) -> Result<(usize, usize)> {
 pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
     let on = bool_param(p, "on");
-    let label = str_param(p, "label").filter(|l| !l.is_empty()).unwrap_or("Total").to_string();
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
-        // Excel sums the last column when it holds numbers and counts it otherwise.
-        let last_numeric = sh.tables.get(ti).and_then(|t| t.data_range()).is_some_and(|d| {
-            let col = RangeRef::new(CellRef::new(d.start.row, d.end.col), d.end);
-            let mut it = sh.cells.iter_range(col).filter(|(_, c)| c.has_content()).peekable();
-            it.peek().is_none() || it.any(|(_, c)| matches!(c.value, gridcraft_core::Value::Number(_)))
-        });
         let Some(t) = sh.tables.get_mut(ti) else { return Ok(Json::Null) };
         match which {
             "totals" => {
@@ -212,13 +164,13 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
                     if v {
                         t.range.end.row += 1;
                         if let Some(first) = t.columns.first_mut() {
-                            first.totals_label = Some(label.clone());
+                            first.totals_label = Some("Total".into());
                         }
                         if t.columns.len() > 1
                             && let Some(last) = t.columns.last_mut()
                             && last.totals == TotalsFn::None
                         {
-                            last.totals = if last_numeric { TotalsFn::Sum } else { TotalsFn::Count };
+                            last.totals = TotalsFn::Sum;
                         }
                     } else {
                         let row = t.range.end.row;
@@ -259,10 +211,7 @@ fn write_totals(sh: &mut Sheet, ti: usize) {
         let c = CellRef::new(row, t.range.start.col + i as u32);
         if let Some(code) = col.totals.subtotal_code() {
             let f = format!("=SUBTOTAL({code},{}[{}])", t.name, col.name);
-            sh.set_cell(
-                c,
-                Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c), py: None },
-            );
+            sh.set_cell(c, Cell { formula: Some(std::sync::Arc::new(Formula::new(&f))), value: gridcraft_core::Value::Empty, style: sh.style_id(c) });
         } else if let Some(l) = &col.totals_label {
             sh.set_value(c, gridcraft_core::Value::text(l.as_str()));
         } else {
@@ -292,8 +241,6 @@ pub(super) fn table_total_fn(s: &mut Session, p: &Json) -> Result<Json> {
             && let Some(c) = t.columns.get_mut(i)
         {
             c.totals = f;
-            // Choosing a function, or None, replaces the first column's label.
-            c.totals_label = None;
         }
         write_totals(sh, ti);
         cx.structural = true;
@@ -338,39 +285,28 @@ pub(super) fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
         if let Some(t) = cx.sheet_mut(si)?.tables.get_mut(ti) {
             t.name = name.clone();
         }
-        // Every reference to the table follows the rename. A bare name that is also a defined
-        // name where it is held resolves to the defined name, so it is not the table; in a
-        // workbook name, that is a workbook-level defined name.
-        let shadowed: Vec<bool> = (0..cx.wb.sheets.len()).map(|i| cx.wb.name(&old, i).is_some()).collect();
-        let shadowed_in_book = cx.wb.names.iter().any(|n| n.scope.is_none() && n.name.eq_ignore_ascii_case(&old));
-        let sheet_of: std::collections::HashMap<String, usize> =
-            cx.wb.sheets.iter().enumerate().map(|(i, s)| (s.name.to_ascii_lowercase(), i)).collect();
-        let rename = |sheet: Option<usize>, e: gridcraft_formula::Expr| {
-            let shadow = sheet.map_or(shadowed_in_book, |i| shadowed.get(i).copied().unwrap_or(false));
-            e.map(&mut |x| match x {
-                gridcraft_formula::Expr::Struct(mut st) if st.table.eq_ignore_ascii_case(&old) => {
-                    st.table = name.clone();
-                    gridcraft_formula::Expr::Struct(st)
-                }
-                gridcraft_formula::Expr::Name(n) if !shadow && n.eq_ignore_ascii_case(&old) => gridcraft_formula::Expr::Name(name.clone()),
-                o => o,
-            })
-        };
-        cx.wb.rewrite_references(&|host, e| rename(host.sheet, e));
-        // A bare PivotTable source binds to a table before a defined name (`pivot::resolve_source`),
-        // so a defined name with the old name doesn't shadow it: it follows the rename regardless.
+        // Structured references follow the rename.
         for i in 0..cx.wb.sheets.len() {
-            let names_old = |src: &str| src.trim().trim_start_matches('=').trim().eq_ignore_ascii_case(&old);
-            if !cx.wb.sheet(i).is_some_and(|sh| sh.pivots.iter().any(|pt| names_old(&pt.source))) {
-                continue;
-            }
-            for pt in &mut cx.sheet_mut(i)?.pivots {
-                if names_old(&pt.source) {
-                    pt.source = name.clone();
+            let keys: Vec<(CellRef, std::sync::Arc<Formula>)> =
+                cx.wb.sheets.get(i).map(|s| s.cells.iter().filter_map(|(c, x)| x.formula.clone().map(|f| (c, f))).collect()).unwrap_or_default();
+            // A bare name that is also a defined name resolves to the defined name, so it is not the table.
+            let shadowed = cx.wb.name(&old, i).is_some();
+            let Some(sh) = cx.wb.sheet_mut(i) else { continue };
+            for (c, f) in keys {
+                let Some(e) = f.expr() else { continue };
+                let ne = e.map(&mut |x| match x {
+                    gridcraft_formula::Expr::Struct(mut st) if st.table.eq_ignore_ascii_case(&old) => {
+                        st.table = name.clone();
+                        gridcraft_formula::Expr::Struct(st)
+                    }
+                    gridcraft_formula::Expr::Name(n) if !shadowed && n.eq_ignore_ascii_case(&old) => gridcraft_formula::Expr::Name(name.clone()),
+                    o => o,
+                });
+                if let Some(cell) = sh.cells.get_mut(c) {
+                    cell.formula = Some(std::sync::Arc::new(Formula::from_expr(ne)));
                 }
             }
         }
-        crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|host, e| rename(sheet_of.get(&host.to_ascii_lowercase()).copied(), e))?;
         cx.structural = true;
         Ok(Json::Null)
     })
@@ -378,19 +314,11 @@ pub(super) fn table_rename(s: &mut Session, p: &Json) -> Result<Json> {
 
 pub(super) fn table_convert(s: &mut Session, p: &Json) -> Result<Json> {
     let (si, ti) = find_table(s, p)?;
-    // The ribbon button asks first, as Excel does ("Do you want to convert the table to a normal range?").
-    if bool_param(p, "prompt") == Some(true) {
-        let name = s.doc()?.wb.sheet(si).and_then(|sh| sh.tables.get(ti)).map(|t| t.name.clone()).unwrap_or_default();
-        s.ui_requests.push(crate::UiRequest::Dialog("convertToRange".into(), json!({"table": name})));
-        return Ok(json!({"table": name}));
-    }
     edit(s, |cx| {
         // Apply the table look as plain formatting, then drop the table.
         let wb = &mut cx.wb;
         let Some(t) = wb.sheet(si).and_then(|sh| sh.tables.get(ti)).cloned() else { return Ok(Json::Null) };
         let looks: Vec<(CellRef, Style)> = t.range.iter().map(|c| (c, crate::tables::table_cell_style(wb, si, &t, c))).collect();
-        // Structured references to the table become the A1 references they stand for.
-        crate::tables::unstructure(wb, si, &t);
         for (c, st) in looks {
             let id = wb.styles.intern(st);
             if let Some(sh) = wb.sheet_mut(si) {

@@ -138,7 +138,7 @@ pub(super) fn open_top10(app: &SheetApp, params: &Json) -> Option<Dialog> {
 fn op_combo(ui: &mut egui::Ui, id: &str, ops: &[(&str, &str)], value: &mut String, blank: bool) {
     let lang = crate::i18n::current(ui.ctx());
     let shown = ops.iter().find(|(op, _)| op == value).map_or("", |(_, label)| lang.tr(label));
-    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(shown).show_ui(ui, |ui| {
+    craft_ui::ComboBox::from_id_salt(id).width(170.0).selected_text(shown).show_ui(ui, |ui| {
         if blank {
             ui.selectable_value(value, String::new(), " ");
         }
@@ -151,7 +151,7 @@ fn op_combo(ui: &mut egui::Ui, id: &str, ops: &[(&str, &str)], value: &mut Strin
 /// A value box with the column's values in a dropdown beside it, like Excel's combo box.
 fn value_combo(ui: &mut egui::Ui, id: &str, items: &[String], value: &mut String) {
     ui.add(egui::TextEdit::singleline(value).desired_width(150.0));
-    egui::ComboBox::from_id_salt(id).width(18.0).selected_text("").show_ui(ui, |ui| {
+    craft_ui::ComboBox::from_id_salt(id).width(18.0).selected_text("").show_ui(ui, |ui| {
         egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
             for item in items {
                 if ui.selectable_label(value == item, item).clicked() {
@@ -236,13 +236,13 @@ pub(super) fn top10_autofilter(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Di
     ui.label(lang.tr("Top 10|Show"));
     ui.horizontal(|ui| {
         let side = if bottom { lang.tr("Top 10|Bottom") } else { lang.tr("Top 10|Top") };
-        egui::ComboBox::from_id_salt("top10_side").width(80.0).selected_text(side).show_ui(ui, |ui| {
+        craft_ui::ComboBox::from_id_salt("top10_side").width(80.0).selected_text(side).show_ui(ui, |ui| {
             ui.selectable_value(&mut bottom, false, lang.tr("Top 10|Top"));
             ui.selectable_value(&mut bottom, true, lang.tr("Top 10|Bottom"));
         });
         ui.add(egui::DragValue::new(&mut count).range(1..=if percent { 100 } else { 500 }));
         let unit = if percent { lang.tr("Top 10|Percent") } else { lang.tr("Top 10|Items") };
-        egui::ComboBox::from_id_salt("top10_unit").width(90.0).selected_text(unit).show_ui(ui, |ui| {
+        craft_ui::ComboBox::from_id_salt("top10_unit").width(90.0).selected_text(unit).show_ui(ui, |ui| {
             ui.selectable_value(&mut percent, false, lang.tr("Top 10|Items"));
             ui.selectable_value(&mut percent, true, lang.tr("Top 10|Percent"));
         });

@@ -116,14 +116,14 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confir
             ui.label(if label { lang.tr("Show items for which the label") } else { lang.tr("Show items for which") });
             ui.horizontal(|ui| {
                 if !label {
-                    egui::ComboBox::from_id_salt("pivot_vf_field").width(120.0).selected_text(vf.clone()).show_ui(ui, |ui| {
+                    craft_ui::ComboBox::from_id_salt("pivot_vf_field").width(120.0).selected_text(vf.clone()).show_ui(ui, |ui| {
                         for f in &fields {
                             ui.selectable_value(&mut vf, f.clone(), f.as_str());
                         }
                     });
                 }
                 let shown = ops.iter().find(|(o, _)| *o == op).map(|(_, l)| lang.tr(l)).unwrap_or_default();
-                egui::ComboBox::from_id_salt("pivot_filter_op").width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt("pivot_filter_op").width(150.0).selected_text(shown).show_ui(ui, |ui| {
                     for (o, l) in &ops {
                         ui.selectable_value(&mut op, o.to_string(), lang.tr(l));
                     }
@@ -170,7 +170,7 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confir
             ui.label(lang.tr("Top 10|Show"));
             ui.horizontal(|ui| {
                 let side = if bottom { lang.tr("Top 10|Bottom") } else { lang.tr("Top 10|Top") };
-                egui::ComboBox::from_id_salt("pivot_top_side").width(70.0).selected_text(side).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt("pivot_top_side").width(70.0).selected_text(side).show_ui(ui, |ui| {
                     ui.selectable_value(&mut bottom, false, lang.tr("Top 10|Top"));
                     ui.selectable_value(&mut bottom, true, lang.tr("Top 10|Bottom"));
                 });
@@ -180,13 +180,13 @@ pub(super) fn show(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confir
                     "sum" => lang.tr("Top 10|Sum"),
                     _ => lang.tr("Top 10|Items"),
                 };
-                egui::ComboBox::from_id_salt("pivot_top_by").width(80.0).selected_text(unit(&by)).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt("pivot_top_by").width(80.0).selected_text(unit(&by)).show_ui(ui, |ui| {
                     for b in ["items", "percent", "sum"] {
                         ui.selectable_value(&mut by, b.to_string(), unit(b));
                     }
                 });
                 ui.label(lang.tr("Top 10|by"));
-                egui::ComboBox::from_id_salt("pivot_top_field").width(120.0).selected_text(vf.clone()).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt("pivot_top_field").width(120.0).selected_text(vf.clone()).show_ui(ui, |ui| {
                     for f in &fields {
                         ui.selectable_value(&mut vf, f.clone(), f.as_str());
                     }

@@ -39,8 +39,6 @@ fn workbook(categories: &str, values: &str) -> Workbook {
             trendlines: Vec::new(),
             quartiles: Default::default(),
             subtotals: Vec::new(),
-            number_format: None,
-            innermost_categories: false,
         }],
         legend: LegendPos::Bottom,
         data_labels: false,

@@ -31,8 +31,6 @@ pub(super) fn options(app: &mut SheetApp, ui: &mut Ui) {
     if ui.checkbox(&mut autosave, lang.tr("Save .xlsx workbooks automatically after every change")).changed() {
         app.toggle_autosave();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    agents_options(app, ui, lang);
     let Some((calc, view)) = app.session.active().map(|d| (d.wb.calc.clone(), d.wb.view)) else { return };
     ui.add_space(18.0);
     // Excel's Advanced › Display options for this workbook: saved with the workbook (#3101).
@@ -46,12 +44,6 @@ pub(super) fn options(app: &mut SheetApp, ui: &mut Ui) {
         if ui.checkbox(&mut on, lang.tr(label)).changed() {
             app.run_or_alert(id, json!({"on": on}));
         }
-    }
-    ui.add_space(18.0);
-    section(ui, lang, "Display options for this worksheet");
-    let mut page_breaks = app.session.active().and_then(|d| d.wb.active().map(|s| s.show_page_breaks)).unwrap_or(false);
-    if ui.checkbox(&mut page_breaks, lang.tr("Show page breaks")).changed() {
-        app.run_or_alert("view.showPageBreaks", json!({"on": page_breaks}));
     }
     ui.add_space(18.0);
     section(ui, lang, "Formulas");
@@ -99,34 +91,6 @@ fn error_checking_options(app: &mut SheetApp, ui: &mut Ui, lang: Language) {
     }
 }
 
-/// The Agents section: the shared Agents page over the saved agent settings, with the suite's
-/// `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its own).
-/// A change runs `options.agents`, which saves it where `gridcraft-cli mcp` reads it.
-#[cfg(not(target_arch = "wasm32"))]
-fn agents_options(app: &mut SheetApp, ui: &mut Ui, lang: Language) {
-    use craft_automation::agents::AgentSettings;
-    use craft_automation::ui::agents::AgentsPage;
-    use craft_ui::patterns::preferences::SettingsDraft;
-    const PAGE: &str = "integrations";
-    let Some(agents) = app.agents.as_ref().filter(|a| a.mcp_flag()) else { return };
-    let (settings, status) = (agents.settings().clone(), agents.status().clone());
-    ui.add_space(18.0);
-    section(ui, lang, "Agents");
-    let mut draft = SettingsDraft::default();
-    if draft.replace(&json!({ PAGE: &settings })).is_err() {
-        return;
-    }
-    let out = AgentsPage::new(PAGE, &mut draft, &status).mcp_flag(true).show(ui);
-    if !out.changed {
-        return;
-    }
-    let Some(next) = draft.get::<AgentSettings>(PAGE).filter(|next| *next != settings) else { return };
-    app.run_or_alert(
-        "options.agents",
-        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
-    );
-}
-
 /// The display theme and interface language controls of the General section.
 fn general_options(app: &mut SheetApp, ui: &mut Ui, lang: Language) {
     egui::Grid::new("backstage_options_general").num_columns(2).spacing(vec2(18.0, 10.0)).show(ui, |ui| {
@@ -137,7 +101,7 @@ fn general_options(app: &mut SheetApp, ui: &mut Ui, lang: Language) {
             "dark" => "Dark",
             _ => "Light",
         };
-        egui::ComboBox::from_id_salt("backstage_theme")
+        craft_ui::ComboBox::from_id_salt("backstage_theme")
             .width(160.0)
             .selected_text(lang.tr(current))
             .show_ui(ui, |ui| {
@@ -151,7 +115,7 @@ fn general_options(app: &mut SheetApp, ui: &mut Ui, lang: Language) {
             .labelled_by(label.id);
         ui.end_row();
         let label = ui.label(lang.tr("Interface language"));
-        egui::ComboBox::from_id_salt("backstage_language")
+        craft_ui::ComboBox::from_id_salt("backstage_language")
             .width(160.0)
             .selected_text(lang.name())
             .show_ui(ui, |ui| {

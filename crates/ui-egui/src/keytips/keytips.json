@@ -1339,7 +1339,9 @@
    "seq": "NW",
    "kind": "command",
    "target": "insert.wordArt",
-   "excel": "WordArt"
+   "pending": true,
+   "excel": "WordArt",
+   "note": "WordArt; reserved until the command lands"
   },
   {
    "seq": "NX",
@@ -1974,13 +1976,6 @@
    "kind": "continue",
    "excel": "Get Data (Power Query) Menu",
    "note": "group level: Power Query variants = GAP"
-  },
-  {
-   "seq": "APNC",
-   "kind": "dialog",
-   "target": "fromClipboard",
-   "excel": "(none)",
-   "note": "From Clipboard… item GridCraft adds to the Get Data menu (Excel's has none); C is free under APN"
   },
   {
    "seq": "APND",

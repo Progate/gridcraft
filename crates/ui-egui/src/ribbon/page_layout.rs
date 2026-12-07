@@ -160,7 +160,7 @@ fn scale_to_fit(app: &mut SheetApp, ui: &mut Ui) {
     egui::Grid::new("scale_to_fit").num_columns(2).spacing(vec2(6.0, 1.0)).show(ui, |ui| {
         for (key, current) in [("Width:", w), ("Height:", h)] {
             let label = ui.label(small(lang.tr(key)));
-            egui::ComboBox::from_id_salt(("scale_to_fit", key))
+            craft_ui::ComboBox::from_id_salt(("scale_to_fit", key))
                 .width(96.0)
                 .selected_text(small(&pages(current)))
                 .show_ui(ui, |ui| {
@@ -176,7 +176,7 @@ fn scale_to_fit(app: &mut SheetApp, ui: &mut Ui) {
         }
         let label = ui.label(small(lang.tr("Scale:")));
         ui.add_enabled_ui(fit.is_none(), |ui| {
-            egui::ComboBox::from_id_salt("scale_to_fit_scale")
+            craft_ui::ComboBox::from_id_salt("scale_to_fit_scale")
                 .width(96.0)
                 .selected_text(small(&format!("{scale}%")))
                 .show_ui(ui, |ui| {

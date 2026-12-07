@@ -15,7 +15,7 @@ fn at(a: &str) -> CellRef {
 }
 
 fn column(name: &str) -> TableColumn {
-    TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None, query_field_id: None }
+    TableColumn { name: name.into(), totals: TotalsFn::None, totals_label: None, formula: None, unique_name: None, xml: None }
 }
 
 fn workbook(selected: Option<Vec<String>>) -> Workbook {
@@ -44,12 +44,11 @@ fn workbook(selected: Option<Vec<String>>) -> Workbook {
         filter: vec![],
         table_type: None,
         connection_id: None,
-        query_table: None,
     });
     if let Some(values) = &selected {
         s.autofilter = Some(AutoFilter {
             range: RangeRef::new(at("A1"), at("C4")),
-            criteria: vec![(1, FilterCriterion::Values { values: values.clone(), blanks: false, identities: Default::default() })],
+            criteria: vec![(1, FilterCriterion::Values { values: values.clone(), blanks: false })],
         });
     }
     s.slicers.push(Slicer {
@@ -83,7 +82,7 @@ fn unzip(bytes: &[u8]) -> HashMap<String, String> {
         let mut f = z.by_index(i).unwrap();
         let mut b = Vec::new();
         f.read_to_end(&mut b).unwrap();
-        m.insert(f.name().unwrap().to_string(), String::from_utf8_lossy(&b).into_owned());
+        m.insert(f.name().to_string(), String::from_utf8_lossy(&b).into_owned());
     }
     m
 }
