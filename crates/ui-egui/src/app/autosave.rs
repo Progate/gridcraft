@@ -46,25 +46,8 @@ struct Track {
     changed_at: f64,
     /// ファイルに書いてある表示の状態
     written_view: ViewKey,
-    /// このプロセスが最後に読んだ・書いたときのファイルの印。書く前に今のファイルと比べる
-    stamp: Option<FileStamp>,
     /// ほかのプロセスがファイルを書き換えていたので、自動保存を止めている。Ctrl+S で上書きすると戻る
     conflict: bool,
-}
-
-/// ファイルの印：更新時刻と大きさ。中身を読まずに、ほかのプロセスが書き換えたかを見る
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-}
-
-impl FileStamp {
-    /// `path` の今の印。ファイルが無い・読めないときは `None`
-    fn of(path: &str) -> Option<FileStamp> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(FileStamp { modified: meta.modified().ok(), len: meta.len() })
-    }
 }
 
 /// ほかの窓（プロセス）がファイルを書き換えたので自動保存を止めたときの、状態欄と `flush_autosave` の文
@@ -198,10 +181,11 @@ impl SheetApp {
                     t.seen = seen;
                     t.changed_at = now;
                 }
-                // 初めて見たブックは、ファイルと同じ表示で開いたものとし、今のファイルの印を覚える
+                // 初めて見たブックは、ファイルと同じ表示で開いたものとする。ファイルの印は、ここではなく、読む前に
+                // 開いたファイルから取ってブックが持つ（`DocState::file_stamp`）：ここで取ると、読んでから
+                // ここまでの間に別の窓が保存した版の印が、古い中身に付く
                 None => {
-                    let stamp = d.path.as_deref().and_then(FileStamp::of);
-                    self.autosave.tracks.insert(d.uid, Track { seen, changed_at: now, written_view: view, stamp, conflict: false });
+                    self.autosave.tracks.insert(d.uid, Track { seen, changed_at: now, written_view: view, conflict: false });
                 }
             }
         }
@@ -215,31 +199,31 @@ impl SheetApp {
         }
         self.autosave.last_save = Some(now);
         // 同じファイルを別の窓（別のプロセス）でも開いていると、どちらも自分の変更だけを書くので、後から書いた
-        // ほうが相手の変更を消す。読んだ・書いたときの印から変わっていたら上書きせず、自動保存を止める
-        let path = self.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
-        if let Some(t) = self.autosave.tracks.get_mut(&uid)
-            && let Some(known) = t.stamp
-            && path.as_deref().and_then(FileStamp::of) != Some(known)
-        {
-            t.conflict = true;
-            return Err(self.ui.language.tr(AUTOSAVE_CONFLICT).to_string());
+        // ほうが相手の変更を消す。エンジンが、ブックを組み立てて一時ファイルに書いたあと、置き換える直前に
+        // 読んだ・書いたときの印と比べ、変わっていたら置き換えない。そのときは自動保存を止める
+        match self.session.save_document_unless_changed(uid) {
+            Ok(_) => {
+                self.autosave_note_written(uid);
+                Ok(())
+            }
+            Err(e) if e.to_string().contains(gridcraft_engine::io::FILE_CHANGED) => {
+                if let Some(t) = self.autosave.tracks.get_mut(&uid) {
+                    t.conflict = true;
+                }
+                Err(self.ui.language.tr(AUTOSAVE_CONFLICT).to_string())
+            }
+            Err(e) => Err(crate::clean_error(&e.to_string())),
         }
-        let r = self.session.save_document(uid).map(|_| ()).map_err(|e| crate::clean_error(&e.to_string()));
-        if r.is_ok() {
-            self.autosave_note_written(uid);
-        }
-        r
     }
 
     /// ブック `uid` の今の表示の状態がファイルに書かれたと覚える
     fn autosave_note_written(&mut self, uid: u64) {
         let Some(d) = self.session.documents().iter().find(|d| d.uid == uid) else { return };
         let view = ViewKey::of(d);
-        // 自分の書き込みで変わった印は、ほかのプロセスの変更に数えない
-        let stamp = d.path.as_deref().and_then(FileStamp::of);
+        // 書いたファイルの印はエンジンが書いたファイルから取り直している（`DocState::file_stamp`）ので、
+        // 自分の書き込みはほかのプロセスの変更に数えない
         if let Some(t) = self.autosave.tracks.get_mut(&uid) {
             t.written_view = view;
-            t.stamp = stamp;
             t.conflict = false;
         }
     }
@@ -752,6 +736,27 @@ mod tests {
         set(&mut second, "C1", "8");
         second.flush_autosave().unwrap();
         assert_eq!(read(&book).sheets[0].value(CellRef::new(0, 2)), Value::Number(8.0));
+    }
+
+    /// 開いて読んだあと、最初に自動保存の状態を見るまでの間に別の窓が保存した：その版を上書きしない
+    /// （以前は最初に見たときにパスから印を取ったので、古い中身に新しい版の印が付いて上書きしていた）
+    #[test]
+    fn a_file_saved_elsewhere_right_after_it_was_opened_is_not_overwritten() {
+        let dir = folder("opened");
+        let book = dir.join("課題.xlsx");
+        write_book(&book, |_| {});
+        let mut app = SheetApp::new(Session::new(), Services::default());
+        app.open_path(&text(&book));
+        write_book(&book, |s| {
+            s.execute("cell.set", json!({"cell": "B1", "input": "the other window"})).unwrap();
+        });
+        app.set_autosave_default(true);
+        app.autosave_tick(0.0);
+        set(&mut app, "A1", "2");
+        assert!(app.flush_autosave().is_err());
+        assert_eq!(app.autosave_block(uid(&app)), Some(AutoSaveBlock::Conflict));
+        assert_eq!(read(&book).sheets[0].value(CellRef::new(0, 1)), Value::text("the other window"));
+        assert_eq!(a1(&book), Value::Number(1.0));
     }
 
     /// 書き込みに失敗したまま変更が残っているときは、何度呼んでも Ok を返さない

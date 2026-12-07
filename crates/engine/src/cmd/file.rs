@@ -58,6 +58,8 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
 }
 
 fn open(s: &mut Session, p: &Json) -> Result<Json> {
+    // 読んだファイルの印は、読む前に開いたファイルから取る（`read_file_stamped`）
+    let mut stamp = None;
     let (name, bytes) = if let Some(b) = str_param(p, "base64") {
         (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
     } else if let Some(path) = str_param(p, "path") {
@@ -66,7 +68,9 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
             s.set_active(i);
             return Ok(json!({"index": i, "alreadyOpen": true}));
         }
-        (path.to_string(), crate::io::read_file(path)?)
+        let (bytes, read) = crate::io::read_file_stamped(path)?;
+        stamp = Some(read);
+        (path.to_string(), bytes)
     } else {
         s.ui_requests.push(crate::UiRequest::Dialog("open".into(), json!({})));
         return ok();
@@ -126,6 +130,9 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     if crate::io::FileKind::from_path(&name).is_none() && gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx {
         doc.content_kind = Some(crate::io::FileKind::Xlsx);
     }
+    if doc.path.is_some() {
+        doc.file_stamp = stamp;
+    }
     let i = s.add_document(doc);
     // The decrypted-workbook notice is for the info bar, not a message box.
     let info_bar = [crate::io::DECRYPTED_NOTICE, protect::OPENED_FINAL, protect::OPENED_READ_ONLY_RECOMMENDED];
@@ -156,11 +163,15 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return super::print::export_pdf(s, &json!({"path": path}));
     }
-    save_document_to(s.doc_mut()?, path)
+    save_document_to(s.doc_mut()?, path, false)
 }
 
 /// Writes `d` to `path`: the body of Save once the target is known (not a PDF).
-fn save_document_to(d: &mut DocState, path: String) -> Result<Json> {
+///
+/// `unless_changed` は自動保存の書き方：ブックを組み立てて一時ファイルに書いたあと、置き換える直前に、ファイルが
+/// `d.file_stamp` のままかを比べ、ほかのプロセスが書き換えていたら置き換えない（[`crate::io::write_file_unless_changed`]）。
+/// Save（Ctrl+S）は学習者が上書きを選んだので比べない。
+fn save_document_to(d: &mut DocState, path: String, unless_changed: bool) -> Result<Json> {
     // The document's own file keeps the format its content had when opened; any other path
     // goes by its extension. Relative paths to linked workbooks are rewritten for the new folder.
     let kind = crate::io::FileKind::from_path(&path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path.as_str())));
@@ -170,9 +181,14 @@ fn save_document_to(d: &mut DocState, path: String) -> Result<Json> {
         Some(kind) => crate::io::save_bytes_as(wb, &path, kind)?,
         None => crate::io::save_bytes(wb, &path)?,
     };
-    crate::io::write_file(&path, &bytes)?;
+    let stamp = if unless_changed {
+        crate::io::write_file_unless_changed(&path, &bytes, d.file_stamp)?
+    } else {
+        crate::io::write_file_with_stamp(&path, &bytes)?
+    };
     // Only a full-fidelity format clears the dirty flag and becomes the document's file.
     if matches!(kind, Some(crate::io::FileKind::Xlsx | crate::io::FileKind::Json)) {
+        d.file_stamp = Some(stamp);
         // The new file is the workbook's own now, so `CELL("filename")` reports it (#1489). Set
         // before the `saved` snapshot, or the workbook would read as dirty the moment it was
         // saved; and only when it changes, so an ordinary Save does not clone the workbook.
@@ -197,7 +213,15 @@ impl Session {
     pub fn save_document(&mut self, uid: u64) -> Result<Json> {
         let d = self.docs.iter_mut().find(|d| d.uid == uid).ok_or(crate::EngineError::NoDocument)?;
         let path = d.path.clone().ok_or_else(|| bad("file.save", "the workbook has no file yet"))?;
-        save_document_to(d, path)
+        save_document_to(d, path, false)
+    }
+
+    /// [`Session::save_document`] の自動保存の書き方：ファイルを最後に読んだ・書いたとき（[`DocState::file_stamp`]）
+    /// から、ほかのプロセスが書き換えていたら上書きせず、[`crate::io::FILE_CHANGED`] の入ったエラーを返す。
+    pub fn save_document_unless_changed(&mut self, uid: u64) -> Result<Json> {
+        let d = self.docs.iter_mut().find(|d| d.uid == uid).ok_or(crate::EngineError::NoDocument)?;
+        let path = d.path.clone().ok_or_else(|| bad("file.save", "the workbook has no file yet"))?;
+        save_document_to(d, path, true)
     }
 }
 

@@ -887,3 +887,64 @@ fn the_merge_index_holds_a_bounded_number_of_cells() {
     sh.merges = vec![RangeRef::new(CellRef::new(0, 0), CellRef::new(1_000_000, 0))];
     assert!(merge_index(&sh, rect).is_none());
 }
+
+/// テストごとの空のフォルダ（終わると消える）
+struct StampDir(std::path::PathBuf);
+
+impl StampDir {
+    fn new(name: &str) -> StampDir {
+        let dir = std::env::temp_dir().join(format!("gridcraft-stamp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        StampDir(dir)
+    }
+    fn file(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for StampDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 別のプロセスの保存：一時ファイルに書いて名前を変える（GridCraft の保存と同じ置き換え）
+fn replace_from_elsewhere(path: &str, bytes: &[u8]) {
+    let tmp = format!("{path}.other");
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+/// 読んでいる間に別のプロセスが保存したら、印はその保存の前の版を指し、次の自動保存は上書きしない
+#[test]
+fn a_file_replaced_while_it_is_read_is_not_overwritten_later() {
+    let dir = StampDir::new("read");
+    let path = dir.file("book.xlsx");
+    std::fs::write(&path, b"first version").unwrap();
+    let (bytes, stamp) = read_file_stamped_with(&path, &mut || replace_from_elsewhere(&path, b"the other window's version")).unwrap();
+    assert_eq!(bytes, b"first version", "開いたファイルの中身を読む");
+    assert_ne!(Some(stamp), FileStamp::of(&path), "印は読んだ版のもので、あとから保存された版のものではない");
+    let err = write_file_unless_changed(&path, b"autosaved", Some(stamp)).unwrap_err();
+    assert!(err.to_string().contains(FILE_CHANGED), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"the other window's version");
+}
+
+/// 組み立てたあと・置き換える前に別のプロセスが書いたら、置き換えない。一時ファイルも残さない
+#[test]
+fn a_file_written_after_the_workbook_is_built_is_not_replaced() {
+    let dir = StampDir::new("write");
+    let path = dir.file("book.xlsx");
+    std::fs::write(&path, b"first version").unwrap();
+    let stamp = FileStamp::of(&path).unwrap();
+    let err = write_file_stamped(&path, b"autosaved", Some(stamp), &mut || replace_from_elsewhere(&path, b"the other window's version")).unwrap_err();
+    assert!(err.to_string().contains(FILE_CHANGED), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"the other window's version");
+    assert!(!std::path::Path::new(&format!("{path}.sctmp")).exists());
+
+    // 変わっていなければ置き換え、置き換えたファイルの印を返す
+    let now = FileStamp::of(&path).unwrap();
+    let written = write_file_unless_changed(&path, b"autosaved", Some(now)).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"autosaved");
+    assert_eq!(Some(written), FileStamp::of(&path), "自分の書き込みの印は、置き換えたファイルの印と同じ");
+}

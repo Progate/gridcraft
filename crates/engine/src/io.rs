@@ -1033,8 +1033,45 @@ fn script_sandbox_check(path: &str) -> Result<()> {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// ファイルの印：更新時刻と大きさ。中身を読まずに、ほかのプロセスがファイルを書き換えたかを見る。
+/// 同じ大きさのまま、更新時刻の刻みの中で書き換えられたときは見分けられない。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
+}
+
+impl FileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp { modified: meta.modified().ok(), len: meta.len() }
+    }
+
+    /// `path` の今の印。ファイルが無い・読めないときは `None`
+    pub fn of(path: &str) -> Option<FileStamp> {
+        std::fs::metadata(path).ok().map(|m| FileStamp::from_metadata(&m))
+    }
+}
+
+/// 保存しようとしたファイルを、ほかのプロセスが書き換えていた（[`write_file_unless_changed`]）。
+/// エラーの文にこれが入る
+pub const FILE_CHANGED: &str = "was changed by another program since it was opened or saved";
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn read_file(path: &str) -> Result<Vec<u8>> {
+    read_file_stamped(path).map(|(bytes, _)| bytes)
+}
+
+/// [`read_file`] と、読んだファイルの印。印は開いたファイルから、読む前に取る：読んでいる間に別のプロセスが
+/// 書き換えると、その書き換えは印に入らず、次に保存するときに見分けられる（読んだあとで取ると、古い中身に
+/// 新しい版の印が付き、上書きしてその変更を消してしまう）。
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn read_file_stamped(path: &str) -> Result<(Vec<u8>, FileStamp)> {
+    read_file_stamped_with(path, &mut || {})
+}
+
+/// [`read_file_stamped`] の本体。`between` は印を取ったあと・読む前に呼ぶ（テストがここで書き換える）
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn read_file_stamped_with(path: &str, between: &mut dyn FnMut()) -> Result<(Vec<u8>, FileStamp)> {
     use std::io::Read;
     script_sandbox_check(path)?;
     // Checked before opening: opening a FIFO nobody writes to blocks the calling (GUI) thread.
@@ -1046,16 +1083,19 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
     let f = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     // A symlink to an endless device reports length 0 but streams forever, so metadata
     // alone never bounds the read: require a real file and cap the bytes actually taken.
-    if !f.metadata().map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
+    let meta = f.metadata().map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !meta.is_file() {
         return Err(EngineError::Other(format!("{path}: only regular files can be opened")));
     }
+    let stamp = FileStamp::from_metadata(&meta);
+    between();
     let mut buf = Vec::new();
     let mut limited = (&f).take(MAX_READ_BYTES + 1);
     limited.read_to_end(&mut buf).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     if buf.len() as u64 > MAX_READ_BYTES {
         return Err(EngineError::Other("files larger than 2 GB aren't supported".into()));
     }
-    Ok(buf)
+    Ok((buf, stamp))
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -1064,8 +1104,38 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
     Err(EngineError::Other(format!("{path}: no file system in the browser")))
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn read_file_stamped(path: &str) -> Result<(Vec<u8>, FileStamp)> {
+    script_sandbox_check(path)?;
+    Err(EngineError::Other(format!("{path}: no file system in the browser")))
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    write_file_stamped(path, bytes, None, &mut || {}).map(|_| ())
+}
+
+/// [`write_file`] で、ファイルが `expected` の印のときだけ置き換える（`None` なら比べない：印を持たないブック）。
+/// ほかのプロセスが書き換えていたら書かずに
+/// [`FILE_CHANGED`] の入ったエラーを返す。返す印は、置き換えたファイルそのもの（書いた一時ファイル）から取る。
+///
+/// 印を比べるのは、中身を一時ファイルに書き終え、置き換える直前にする。比べてから置き換えるまでの一瞬に
+/// 書かれると見分けられないが、BrowserOS（WASI）にはファイルのロックが無く、この一瞬は塞げない。
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn write_file_unless_changed(path: &str, bytes: &[u8], expected: Option<FileStamp>) -> Result<FileStamp> {
+    write_file_stamped(path, bytes, expected, &mut || {})
+}
+
+/// [`write_file`] と、置き換えたファイルの印（比べずに書く：学習者が上書きを選んだ保存）
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn write_file_with_stamp(path: &str, bytes: &[u8]) -> Result<FileStamp> {
+    write_file_stamped(path, bytes, None, &mut || {})
+}
+
+/// 書いて置き換え、置き換えたファイルの印を返す。`check` があれば、置き換える直前に今のファイルの印と比べる。
+/// `before_check` は一時ファイルを書き終えたあと・比べる前に呼ぶ（テストがここで書き換える）
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn write_file_stamped(path: &str, bytes: &[u8], check: Option<FileStamp>, before_check: &mut dyn FnMut()) -> Result<FileStamp> {
     use std::io::Write;
     script_sandbox_check(path)?;
     // Write to a temporary file, then rename: a crash never leaves a half-written workbook.
@@ -1113,12 +1183,26 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         EngineError::Other(format!("{path}: {e}"))
     })?;
+    // 置き換えたあとのファイルの印。名前を変えても更新時刻と大きさは変わらないので、書いた一時ファイルから取る
+    // （置き換えたあとでパスから取ると、その間にほかのプロセスが書いた版の印になる）
+    let stamp = f.metadata().map(|m| FileStamp::from_metadata(&m)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        EngineError::Other(format!("{path}: {e}"))
+    })?;
+    before_check();
+    if let Some(expected) = check
+        && FileStamp::of(path) != Some(expected)
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EngineError::Other(format!("{path} {FILE_CHANGED}")));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         // A write or rename that fails (full disk, the workbook locked by another app) leaves
         // no temporary file beside the user's workbook.
         let _ = std::fs::remove_file(&tmp);
         EngineError::Other(format!("{path}: {e}"))
-    })
+    })?;
+    Ok(stamp)
 }
 
 /// The mode a saved file gets from the file it replaces (`old`): all of it when its group was
@@ -1130,6 +1214,18 @@ fn restored_mode(old: u32, group_kept: bool) -> u32 {
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn write_file(path: &str, _bytes: &[u8]) -> Result<()> {
+    script_sandbox_check(path)?;
+    Err(EngineError::Other(format!("{path}: no file system in the browser")))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn write_file_unless_changed(path: &str, _bytes: &[u8], _expected: Option<FileStamp>) -> Result<FileStamp> {
+    script_sandbox_check(path)?;
+    Err(EngineError::Other(format!("{path}: no file system in the browser")))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn write_file_with_stamp(path: &str, _bytes: &[u8]) -> Result<FileStamp> {
     script_sandbox_check(path)?;
     Err(EngineError::Other(format!("{path}: no file system in the browser")))
 }
