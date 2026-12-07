@@ -18,12 +18,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("ui-egui/src/i18n/", "Join the ArtCraft Discord", "community links only"),
     // フォントの方針の検査（開発者向けのエラー）
     ("ui-egui/src/craft_fonts_policy.rs", "GridCraft only permits", "developer check"),
-    // 保存したブックの docProps/app.xml。演習の判定（excel-l1-file-formats）が Application の GridCraft を見ている
-    ("xlsx/src/write.rs", "<Application>GridCraft</Application>", "read by an exercise judge"),
     // 上流の名前を持つ定数そのもの
     ("core/src/app_name.rs", "UPSTREAM_APP_NAME", "the upstream default"),
     ("core/src/app_name.rs", "\"GridCraft\"", "the upstream default"),
 ];
+
+/// xlsx（zip）の中の 1 つの部品を文字列で読む。圧縮は Stored と Deflate のどちらでもよいよう、
+/// gridcraft-xlsx の読み込みを使わず、エンジンで開き直さずに確かめる
+fn unzip_part(bytes: &[u8], name: &str) -> String {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut part = zip.by_name(name).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut part, &mut text).unwrap();
+    text
+}
 
 fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -121,4 +129,8 @@ fn the_name_set_by_the_host_is_what_the_learner_sees() {
     assert!(e.contains("テスト名") && !e.contains("GridCraft"), "{e}");
     let osversion = s.execute("cell.set", json!({"cell": "A1", "input": "=INFO(\"osversion\")"})).unwrap();
     assert_eq!(osversion["value"], "テスト名");
+    // 保存したブックの作成アプリ（docProps/app.xml の Application）も、その名前
+    let bytes = gridcraft_engine::io::save_bytes(&s.doc().unwrap().wb, "Book.xlsx").unwrap();
+    let app_xml = unzip_part(&bytes, "docProps/app.xml");
+    assert!(app_xml.contains("<Application>テスト名</Application>"), "{app_xml}");
 }

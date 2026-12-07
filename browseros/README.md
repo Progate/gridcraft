@@ -36,7 +36,7 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   box titles, About and Account, ribbon tips, error messages, the solver report heading, `INFO("osversion")`, the PDF
   creator, the PivotTable's `refreshedBy`) comes from `app_name()`, and the translations write it as `{app}`.
   `@progate/browser-sheet` sets it, so learners never see the upstream name. The default stays GridCraft.
-  `docProps/app.xml` keeps `<Application>GridCraft</Application>`: an exercise judge reads it.
+  The application name a saved workbook records (`docProps/app.xml`) comes from it too.
   `tests/app_display_name.rs` scans the sources so no new literal name slips in.
 - **AutoSave works as in Microsoft 365 with a OneDrive workbook** (`crates/ui-egui/src/app/autosave.rs`). It saves a
   few seconds after editing stops (and leaves a gap between saves), to the workbook's current path in its own

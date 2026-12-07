@@ -496,7 +496,9 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
     core.push_str("</cp:coreProperties>");
     out.part("docProps/core.xml", Some("application/vnd.openxmlformats-package.core-properties+xml"), core.into_bytes());
     let mut app = String::from(XML_DECL);
-    app.push_str("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>GridCraft</Application>");
+    app.push_str("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">");
+    // Excel の［プロパティ］に出る作成アプリの名前。学習者に上流の名前を見せないように、アプリの名前から作る
+    let _ = write!(app, "<Application>{}</Application>", esc(gridcraft_core::app_name()));
     app.push_str(&titles_of_parts(wb));
     if !company.is_empty() {
         let _ = write!(app, "<Company>{}</Company>", esc(&company));
