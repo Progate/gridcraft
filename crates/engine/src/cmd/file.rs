@@ -156,7 +156,11 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
     if std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
         return super::print::export_pdf(s, &json!({"path": path}));
     }
-    let d = s.doc_mut()?;
+    save_document_to(s.doc_mut()?, path)
+}
+
+/// Writes `d` to `path`: the body of Save once the target is known (not a PDF).
+fn save_document_to(d: &mut DocState, path: String) -> Result<Json> {
     // The document's own file keeps the format its content had when opened; any other path
     // goes by its extension. Relative paths to linked workbooks are rewritten for the new folder.
     let kind = crate::io::FileKind::from_path(&path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path.as_str())));
@@ -180,6 +184,21 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
         d.path = Some(path.clone());
     }
     Ok(json!({"path": path, "bytes": bytes.len()}))
+}
+
+impl Session {
+    /// 開いているブック `uid` を、そのブック自身のファイル（`path`）へ上書きする。自動保存が使う。
+    ///
+    /// `file.save` は作業中のブックしか書けないので、裏にあるブック（［開く］で別のブックを開いた後の、
+    /// 演習のブックなど）を、作業中のブックを切り替えずに書くために分けてある。書き方は Save と同じ
+    /// （`save_document_to`）。PDF などの書き出しのパスは扱わない。
+    ///
+    /// @return Save と同じ `{path, bytes}`。`uid` のブックが無い・ファイルがまだ無いときは Err
+    pub fn save_document(&mut self, uid: u64) -> Result<Json> {
+        let d = self.docs.iter_mut().find(|d| d.uid == uid).ok_or(crate::EngineError::NoDocument)?;
+        let path = d.path.clone().ok_or_else(|| bad("file.save", "the workbook has no file yet"))?;
+        save_document_to(d, path)
+    }
 }
 
 fn save_as(s: &mut Session, p: &Json) -> Result<Json> {

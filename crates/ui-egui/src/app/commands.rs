@@ -26,6 +26,9 @@ impl SheetApp {
         if matches!(id, "file.save" | "file.saveAs" | "file.saveBytes") {
             self.store_view_state();
         }
+        self.autosave_before_save(id, &params);
+        let saving = matches!(id, "file.save" | "file.saveAs").then(|| self.session.active().map(|d| (d.uid, d.path.clone()))).flatten();
+        let save_params = saving.as_ref().map(|_| params.clone());
         if matches!(
             id,
             "sheet.activate"
@@ -57,6 +60,10 @@ impl SheetApp {
         let before = self.session.active_window();
         let zoom_from = matches!(id, "view.zoom" | "view.zoom100" | "view.zoomToSelection").then(|| crate::grid::Trace::key(self));
         let r = self.session.run(id, params);
+        if let (Some(p), true) = (&save_params, r.is_ok()) {
+            self.autosave_after_save(id, p, saving);
+        }
+        self.autosave_after_mark_final(id, &r);
         if let Some(from) = zoom_from {
             crate::grid::Trace::keep_through_zoom(self, from);
         }

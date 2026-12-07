@@ -22,6 +22,17 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   dependency only off wasm (`cfg(not(target_arch = "wasm32"))`), and the update check (`updates_ui`) is compiled
   out on WASI as on the web. BrowserOS gets new builds through `@progate/browser-sheet`.
 - **The community link can be turned off** (`Chrome::community_links`): the Discord link in the About dialog.
+- **AutoSave works as in Microsoft 365 with a OneDrive workbook** (`crates/ui-egui/src/app/autosave.rs`). It saves a
+  few seconds after editing stops (and leaves a gap between saves), to the workbook's current path in its own
+  package kind (.xlsx, .xlsm, .xltx, .xltm). It writes only the workbooks the app was started with and the ones
+  saved with Save As since; a workbook opened later, a new one without a name, or a CSV is never written. It waits
+  while a dialog is open or a cell or text box is being edited, skips a workbook that is still marked as final (the
+  mark itself is written first), and counts what goes into the file without making the workbook dirty (the active
+  sheet, Page Break Preview) as a change. Save As first writes pending changes to the original file. Two calls are
+  for `@progate/browser-sheet`: `SheetApp::set_autosave_default(true)` turns it on by default (a choice the user
+  made with the switch wins), and `SheetApp::flush_autosave()` writes what is waiting at once, before an exercise
+  is judged, or says why it can't (`Err` with the reason to show). Saving a workbook that is not the active one
+  goes through `Session::save_document`.
 
 ## Shortcuts the browser keeps
 

@@ -1,5 +1,3 @@
-#[cfg(test)]
-use super::clock::monotonic_ms;
 use super::clock::now_ms;
 use super::services::{Chrome, Services};
 use super::state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
@@ -11,6 +9,9 @@ use super::{
     keytips, macro_ui, panes, pivot_pane, printing, ribbon, tabs, text_box, theme, widgets,
 };
 
+mod autosave;
+pub(crate) use autosave::AutoSave;
+pub use autosave::AutoSaveBlock;
 mod clipboard;
 mod commands;
 mod editing;
@@ -101,6 +102,7 @@ impl SheetApp {
             parked: HashMap::new(),
             native_windows: false,
             arrange_windows: None,
+            autosave: AutoSave::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
         }
@@ -505,15 +507,19 @@ mod lifecycle_tests {
         let path = dir.join("autosave.xlsx");
         app.run("cell.set", serde_json::json!({"cell": "A1", "input": "42"})).unwrap();
         app.ui.autosave = true;
+        // A workbook the app was started with (it has its file before the first frame).
         app.session.active_mut().unwrap().path = Some(path.to_string_lossy().into_owned());
-        app.grid.last_autosave = monotonic_ms() - 3000.0;
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        assert!(!path.exists(), "a change is saved once editing has paused, not at once");
+        app.autosave_backdate(60_000.0);
 
         let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
         assert!(path.exists(), "a hidden logic-only tick saves a dirty workbook with a file");
         assert!(!app.session.active().unwrap().is_dirty(), "the save clears the dirty state");
-        let saved_at = app.grid.last_autosave;
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        app.autosave_backdate(60_000.0);
         let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
-        assert_eq!(app.grid.last_autosave, saved_at, "the same change is not saved a second time");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified, "the same change is not saved a second time");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
