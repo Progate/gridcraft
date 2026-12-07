@@ -56,6 +56,25 @@ pub enum Language {
     Ro,
 }
 
+/// 訳（または英語の元の文）の `{app}` にアプリの名前（[`crate::app_name`]）を入れた文。`{app}` が無ければ `None`。
+///
+/// 訳の表は上流の名前を書かず、`{app}` で持つ（包む側が `set_app_name` で名前を変えても、学習者に上流の名前を
+/// 見せない）。[`Language::tr`] は `&str` を返すので、入れた文は文ごとに 1 度だけ作って取っておく：`{app}` を含む
+/// 文は表の数十個に限られ、アプリの名前はプロセスの中で変わらないので、取っておく量は増え続けない。
+fn with_app_name(text: &str) -> Option<&'static str> {
+    if !text.contains("{app}") {
+        return None;
+    }
+    static FILLED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = std::sync::OnceLock::new();
+    let mut filled = FILLED.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(done) = filled.get(text) {
+        return Some(done);
+    }
+    let done: &'static str = Box::leak(crate::with_app_name(text).into_boxed_str());
+    filled.insert(text.to_owned(), done);
+    Some(done)
+}
+
 impl Language {
     pub const ALL: [Self; 19] = [
         Self::En,
@@ -210,10 +229,11 @@ impl Language {
     /// "Orientation") is keyed `context|label`: English shows only the part after the `|`, and a
     /// language without its own translation of the context key shows its translation of the label.
     pub fn tr(self, text: &str) -> &str {
-        self.translated(text).unwrap_or_else(|| match text.rsplit_once('|') {
+        let found = self.translated(text).unwrap_or_else(|| match text.rsplit_once('|') {
             Some((_, label)) => self.translated(label).unwrap_or(label),
             None => text,
-        })
+        });
+        with_app_name(found).unwrap_or(found)
     }
 
     /// The catalog's own translation of `text`, or `None` when it falls back to English.
@@ -274,6 +294,14 @@ impl Language {
 
     pub(crate) fn tr_error(self, message: &str) -> String {
         let message = if message.starts_with("command `") { crate::clean_error(message) } else { message.to_owned() };
+        // エンジンはアプリの名前を入れた文を返すが、訳の表は名前を `{app}` で持つ。名前を `{app}` に戻した文でも引く
+        let app = crate::app_name();
+        if message.contains(app) {
+            let template = message.replace(app, "{app}");
+            if let Some(found) = self.translated(&template) {
+                return with_app_name(found).unwrap_or(found).to_owned();
+            }
+        }
 
         let translated = self.tr(&message);
         let fallback = message.rsplit_once('|').map_or(message.as_str(), |(_, label)| label);
@@ -553,7 +581,8 @@ mod tests {
     fn untranslated_text_falls_back_to_english() {
         let label = |key: &'static str| key.rsplit_once('|').map_or(key, |(_, label)| label);
         for (english, _) in ja::CORE {
-            assert_eq!(Language::En.tr(english), label(english));
+            // `{app}` はアプリの名前に替わって出る
+            assert_eq!(Language::En.tr(english), crate::with_app_name(label(english)));
         }
         for language in Language::ALL {
             assert_eq!(language.tr("Sheet1!A1"), "Sheet1!A1");
@@ -582,7 +611,8 @@ mod tests {
             for (english, _) in ja::CORE {
                 let label = english.rsplit_once('|').map_or(*english, |(_, label)| label);
                 let text = language.tr(english);
-                assert_eq!(placeholders(text), placeholders(label), "{language:?}: {english:?} => {text:?}");
+                // `{app}` は `tr` がアプリの名前に替えて返す
+                assert_eq!(placeholders(text), placeholders(&crate::with_app_name(label)), "{language:?}: {english:?} => {text:?}");
                 // Big ribbon buttons whose English fits on one line may still need two.
                 if !label.contains('\n') && !["AutoSum", "PivotTable"].contains(english) {
                     assert!(!text.contains('\n'), "{language:?}: one-line {english:?} => {text:?}");

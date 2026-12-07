@@ -135,7 +135,8 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     }
     let i = s.add_document(doc);
     // The decrypted-workbook notice is for the info bar, not a message box.
-    let info_bar = [crate::io::DECRYPTED_NOTICE, protect::OPENED_FINAL, protect::OPENED_READ_ONLY_RECOMMENDED];
+    let decrypted = gridcraft_core::with_app_name(crate::io::DECRYPTED_NOTICE);
+    let info_bar = [decrypted.as_str(), protect::OPENED_FINAL, protect::OPENED_READ_ONLY_RECOMMENDED];
     let shown: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| !info_bar.contains(w)).collect();
     if !shown.is_empty() {
         let mut message = shown.iter().take(5).copied().collect::<Vec<_>>().join("\n\n");

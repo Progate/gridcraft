@@ -10,6 +10,7 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
+gridcraft-core = { workspace = true }
 skrifa = { workspace = true }
 subsetter = { workspace = true }
 

@@ -544,7 +544,8 @@ impl Default for Prefs {
         Prefs {
             enter_direction: "down".into(),
             autocomplete: true,
-            user_name: "GridCraft User".into(),
+            // 作成者・コメントの名前に出る。アプリの名前を学習者に見せないように、名前から作る
+            user_name: format!("{} User", gridcraft_core::app_name()),
             default_font: gridcraft_model::DEFAULT_FONT.into(),
             default_font_size: gridcraft_model::DEFAULT_FONT_SIZE,
             sheets_in_new_workbook: 1,

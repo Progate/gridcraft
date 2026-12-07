@@ -81,6 +81,8 @@ mod state;
 
 pub use app::{AUTOSAVE_BUSY_CELL, AUTOSAVE_BUSY_DIALOG, AUTOSAVE_BUSY_TEXT_BOX, AUTOSAVE_CONFLICT, AutoSaveBlock};
 pub use clock::{monotonic_ms, now_ms};
+/// 画面に出すアプリの名前（[`gridcraft_engine::core::app_name`]）。包む側は起動の最初に `set_app_name` で入れる
+pub use gridcraft_engine::core::{app_name, set_app_name, with_app_name};
 pub use services::{Chrome, Inbox, Services};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
 pub mod desktop_theme;

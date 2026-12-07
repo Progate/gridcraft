@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Define Name…",
             ["Formulas", "Defined Names"],
             None,
-            "{name, refersTo?: \"=Sheet1!$A$1:$A$10\" (default: the selection), scope?: \"Workbook\"|sheet name, comment?, oldName?, oldScope?, force?: bool} (oldName: edit that name (Name Manager › Edit); a new name also renames it in formulas; a hidden name GridCraft keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
+            "{name, refersTo?: \"=Sheet1!$A$1:$A$10\" (default: the selection), scope?: \"Workbook\"|sheet name, comment?, oldName?, oldScope?, force?: bool} (oldName: edit that name (Name Manager › Edit); a new name also renames it in formulas; a hidden name the app keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
             has_doc,
             define_name
         ),
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Name",
             [],
             None,
-            "{name, scope?: \"Workbook\"|sheet name (default: every scope), force?: bool} (a hidden name GridCraft keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
+            "{name, scope?: \"Workbook\"|sheet name (default: every scope), force?: bool} (a hidden name the app keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
             has_doc,
             delete_name
         ),
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create from Selection",
             ["Formulas", "Defined Names"],
             Some("Cmd+Shift+F3"),
-            "{range?, top?: true, left?: false, bottom?: false, right?: false, replace?: false | true | [names] (existing names are kept and listed in `skipped`; true replaces them all, a list just those), force?: false (labels of the shape GridCraft keeps its own data in, `_gc_<key>_<n>` and `_sc_<key>`, are listed in `skipped` unless force is true)}. With none of range/top/left/bottom/right (the menu and Ctrl+Shift+F3) it opens the Create Names from Selection dialog.",
+            "{range?, top?: true, left?: false, bottom?: false, right?: false, replace?: false | true | [names] (existing names are kept and listed in `skipped`; true replaces them all, a list just those), force?: false (labels of the shape the app keeps its own data in, `_gc_<key>_<n>` and `_sc_<key>`, are listed in `skipped` unless force is true)}. With none of range/top/left/bottom/right (the menu and Ctrl+Shift+F3) it opens the Create Names from Selection dialog.",
             has_doc,
             create_from_selection
         ),
@@ -520,7 +520,8 @@ fn holds_gridcraft_data(wb: &Workbook, name: &str) -> bool {
 fn refuse_stash_name(wb: &Workbook, p: &Json, name: &str) -> Result<()> {
     if holds_gridcraft_data(wb, name) && !bool_param(p, "force").unwrap_or(false) {
         return Err(EngineError::Other(format!(
-            "'{name}' is a name GridCraft keeps its own data in (stored macros, scripts or views). Pass `force: true` to change it anyway."
+            "'{name}' is a name {} keeps its own data in (stored macros, scripts or views). Pass `force: true` to change it anyway.",
+            gridcraft_core::app_name()
         )));
     }
     Ok(())

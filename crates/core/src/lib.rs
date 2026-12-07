@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod addr;
+pub mod app_name;
 pub mod collate;
 pub mod color;
 pub mod date;
@@ -17,6 +18,7 @@ pub use addr::{
     CategoryLevels, CellRef, MAX_COLS, MAX_ROWS, RangeRef, category_levels, col_to_letters, letters_to_col, quote_sheet, sheet_needs_quotes,
     split_areas, split_external, split_sheet, unquote_sheet,
 };
+pub use app_name::{UPSTREAM_APP_NAME, app_name, set_app_name, with_app_name};
 pub use collate::Collation;
 pub use date::DateSystem;
 pub use region::Region;
