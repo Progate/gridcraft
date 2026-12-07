@@ -28,6 +28,9 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   interface). The width a file stores is kept as characters and written back unchanged, and the screen converts
   it with the digit width of the font the grid draws with, as Excel does (ECMA-376 §18.3.1.13); see
   `docs/decisions.md`.
+- **Number formats and entered dates widen columns nobody sized by hand** (`widen_columns_for`), as Excel does: upstream's
+  #1077 (ribbon and Format Cells number formats), plus typed entries that are dates or times or that typing gave a
+  format (`cell.set`, `range.fill`, strings in `range.setValues`). Paste and AutoFill don't widen; see `docs/decisions.md`.
 - **AutoSave works as in Microsoft 365 with a OneDrive workbook** (`crates/ui-egui/src/app/autosave.rs`). It saves a
   few seconds after editing stops (and leaves a gap between saves), to the workbook's current path in its own
   package kind (.xlsx, .xlsm, .xltx, .xltm). It writes only the workbooks the app was started with and the ones

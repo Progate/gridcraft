@@ -1,5 +1,6 @@
 use super::{
-    CellRef, EngineError, Json, RangeRef, Result, Session, StyleId, bad, edit, f64_param, parse_lines, split_sheet, str_param, target_sheet,
+    CellRef, EngineError, Json, RangeRef, Result, Session, StyleId, bad, edit, f64_param, parse_lines, split_sheet, str_param, target_ranges,
+    target_sheet,
 };
 
 // ---------------------------------------------------------------- sizes
@@ -127,6 +128,8 @@ pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
                 };
                 if let Some(e) = sh.cols.get_mut(&c) {
                     e.hidden = zero;
+                    // ［列の幅］・境界のドラッグは手で決めた幅：数値に合わせて広げない（#1077）
+                    e.custom = true;
                 }
             }
         }
@@ -280,9 +283,82 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
             sh.set_col_px(c, w.ceil());
             let e = sh.cols.entry(c).or_default();
             e.hidden = false;
+            e.custom = false; // AutoFit makes a width set by hand automatic again (Excel).
         }
         Ok(Json::Null)
     })
+}
+
+/// After a number format from the ribbon (Increase Decimal, Comma Style, the Number Format list…) or
+/// Format Cells, a column nobody sized by hand widens so the formatted numbers in the target fit,
+/// instead of showing ####. Observed in Excel 16.0 (build 17932): a column at the default width, AutoFitted, or
+/// widened this way before widens to the widest number in the range, also with Wrap Text and a large
+/// font. A width set with Column Width (or by dragging) stays, even when it equals the default. Hidden
+/// columns, text, General numbers (they round to fit), shrink-to-fit and merged cells don't widen,
+/// and columns never narrow.
+pub(super) fn widen_for_numbers(s: &mut Session, p: &Json) -> Result<Json> {
+    let sheet = target_sheet(s, p)?;
+    let ranges = target_ranges(s, p)?;
+    let measure = s.text_width.clone();
+    edit(s, |cx| {
+        let Some(sh) = cx.wb.sheet(sheet) else { return Ok(Json::Null) };
+        let Some(used) = sh.used_range() else { return Ok(Json::Null) };
+        let cells: Vec<CellRef> = ranges
+            .iter()
+            .filter_map(|r| r.intersection(&used))
+            .filter(|r| r.count() <= 4_000_000)
+            .flat_map(|r| sh.cells.iter_range(r).map(|(c, _)| c).collect::<Vec<_>>())
+            .collect();
+        widen_columns_for(cx, sheet, &cells, measure.as_ref())?;
+        Ok(Json::Null)
+    })
+}
+
+/// Widens the columns of `cells` on `sheet` that nobody sized by hand, so each formatted number
+/// among them shows in full (the rule [`widen_for_numbers`] describes). Runs inside the command's
+/// edit, so Undo takes the width back with the change that caused it.
+///
+/// `measure` is the front end's text measure (the font the grid draws with); without one the width is
+/// [`approx_text_width`], which errs on the wide side, as AutoFit Column Width does.
+pub(crate) fn widen_columns_for(cx: &mut crate::cmd::Ctx, sheet: usize, cells: &[CellRef], measure: Option<&crate::TextWidth>) -> Result<()> {
+    let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
+    if sh.show_formulas || cells.is_empty() {
+        return Ok(());
+    }
+    let mut need: std::collections::BTreeMap<u32, f32> = std::collections::BTreeMap::new();
+    // Measured as AutoFit Column Width measures (the UI's font when it supplies one).
+    let mut measured: std::collections::HashMap<(StyleId, String), f32> = Default::default();
+    for &c in cells {
+        let Some(cell) = sh.cells.get(c) else { continue };
+        if !matches!(cell.value, gridcraft_core::Value::Number(_))
+            || sh.cols.get(&c.col).is_some_and(|i| i.custom || i.hidden)
+            || sh.merge_at(c).is_some_and(|m| !m.is_single())
+        {
+            continue;
+        }
+        let id = sh.style_id(c);
+        let st = cx.wb.styles.get(id);
+        if st.num_fmt.as_str() == "General" || st.align.shrink || st.align.h == gridcraft_model::HAlign::Fill {
+            continue;
+        }
+        let text = crate::display::cell_text(&cx.wb, sh, c);
+        let exact = measured.len() < EXACT_TEXT_WIDTHS;
+        let w = *measured.entry((id, text)).or_insert_with_key(|(_, t)| match measure {
+            Some(m) => m(t, &st.font, exact),
+            None => approx_text_width(t, st.font.size, st.font.bold),
+        });
+        let w = w + 6.0 + st.align.indent as f32 * 9.0;
+        let e = need.entry(c.col).or_insert(0.0);
+        *e = e.max(w);
+    }
+    let widen: Vec<(u32, f32)> = need.into_iter().filter(|&(c, w)| w > sh.col_width(c)).collect();
+    let sh = cx.sheet_mut(sheet)?;
+    for (c, w) in widen {
+        // 画面の書体で測った幅なので、その書体の数字の幅で文字数にして持つ。手で決めた幅の印は付けない
+        // （あとでまた広がれるように）
+        sh.set_col_px(c, w.ceil().min(1785.0));
+    }
+    Ok(())
 }
 
 pub(super) fn autofit_rows(s: &mut Session, p: &Json) -> Result<Json> {

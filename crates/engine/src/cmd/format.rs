@@ -620,7 +620,12 @@ fn format_cells(s: &mut Session, p: &Json) -> Result<Json> {
             }
         }
         Ok(Json::Null)
-    })
+    })?;
+    // A number format set here widens columns as the ribbon's do (observed: Excel 16.0).
+    if patch.get("num_fmt").is_some() {
+        widen_for_numbers(s, p)?;
+    }
+    ok()
 }
 
 /// The lines Format Cells' Border tab sets on a selection, by the position Excel's preview shows
@@ -930,7 +935,8 @@ fn number_format(s: &mut Session, p: &Json) -> Result<Json> {
 
 fn set_fmt(s: &mut Session, p: &Json, code: &str) -> Result<Json> {
     let nf = NumFmt::new(&gridcraft_numfmt::canonical_code(code));
-    apply_style(s, p, |st| st.num_fmt = nf.clone())
+    apply_style(s, p, |st| st.num_fmt = nf.clone())?;
+    widen_for_numbers(s, p)
 }
 
 /// Format Cells › Custom › Delete: the workbook no longer uses the custom format `code`; its
@@ -1058,12 +1064,139 @@ mod sizes;
 
 use cell_styles::cell_style;
 pub use cell_styles::{CELL_STYLE_NAMES, builtin_cell_style};
+pub(crate) use sizes::widen_columns_for;
 pub use sizes::{approx_text_width, chars_to_points};
-use sizes::{autofit_cols, autofit_rows, col_width, default_width, hide, row_height};
+use sizes::{autofit_cols, autofit_rows, col_width, default_width, hide, row_height, widen_for_numbers};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn col(s: &crate::Session, c: u32) -> (f32, bool) {
+        let sh = s.active().unwrap().wb.active().unwrap();
+        (sh.col_width(c), sh.cols.get(&c).is_some_and(|i| i.custom))
+    }
+
+    /// #1077: Increase Decimal widened the format but not the column, so the number turned into ####.
+    #[test]
+    fn increase_decimal_widens_a_column_nobody_sized() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("cell.set", json!({"cell": "A1", "input": "3.14159265"})).unwrap();
+        let (default, _) = col(&s, 0);
+        s.execute("home.increaseDecimal", json!({"range": "A1"})).unwrap();
+        let (w, custom) = col(&s, 0);
+        let text = s.execute("cell.get", json!({"cell": "A1"})).unwrap()["text"].as_str().unwrap().to_string();
+        assert_eq!(text, "3.141592650");
+        assert!(w > default, "the column widens for {text}: {w} vs {default}");
+        assert!(w >= approx_text_width(&text, gridcraft_model::DEFAULT_FONT_SIZE, false), "and fits it");
+        assert!(!custom, "it isn't a width set by hand, so it can widen again");
+        s.execute("home.increaseDecimal", json!({"range": "A1"})).unwrap();
+        assert!(col(&s, 0).0 > w, "one more decimal, a little wider again");
+        let wide = col(&s, 0).0;
+        s.execute("home.decreaseDecimal", json!({"range": "A1"})).unwrap();
+        assert_eq!(col(&s, 0).0, wide, "fewer decimals don't narrow it");
+        s.execute("edit.undo", json!({})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(col(&s, 0).0, w, "Undo takes back the format and the width in one step");
+    }
+
+    #[test]
+    fn number_formats_keep_a_width_set_by_hand_and_general_numbers_round_instead() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[1234567.891, 1234567.891, 1234567.891, 1234567.891]]})).unwrap();
+        s.execute("home.columnWidth", json!({"cols": "A:A", "width": 40})).unwrap();
+        assert_eq!(col(&s, 0), (40.0, true), "Column Width (and dragging the border) is a width set by hand");
+        s.execute("home.hideColumns", json!({"cols": "D:D"})).unwrap();
+        for a in ["A1", "B1", "D1"] {
+            s.execute("home.comma", json!({"range": a})).unwrap();
+        }
+        s.execute("home.numberFormat", json!({"range": "C1", "format": "General"})).unwrap();
+        let (default, _) = col(&s, 4);
+        assert_eq!(col(&s, 0), (40.0, true), "a width set by hand stays: the cell shows ####, as in Excel");
+        assert!(col(&s, 1).0 > default, "B widens for 1,234,567.89");
+        assert_eq!(col(&s, 2).0, default, "General rounds to fit instead");
+        assert_eq!(col(&s, 3).0, 0.0, "a hidden column stays hidden");
+        s.execute("home.autofitColumnWidth", json!({"cols": "A:A"})).unwrap();
+        assert!(!col(&s, 0).1, "AutoFit makes a width set by hand automatic again");
+        s.execute("home.wrapText", json!({"range": "A1", "on": true})).unwrap();
+        let fitted = col(&s, 0).0;
+        s.execute("home.increaseDecimal", json!({"range": "A1"})).unwrap();
+        s.execute("home.increaseDecimal", json!({"range": "A1"})).unwrap();
+        assert!(col(&s, 0).0 > fitted, "after AutoFit, with Wrap Text, A widens again");
+    }
+
+    #[test]
+    fn format_cells_widens_for_a_number_format_only() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[1234567.891, 1234567.891]]})).unwrap();
+        let (default, _) = col(&s, 0);
+        s.execute("home.formatCells", json!({"range": "B1", "style": {"font": {"bold": true}}})).unwrap();
+        assert_eq!(col(&s, 1).0, default, "no number format, no widening");
+        s.execute("home.formatCells", json!({"range": "A1", "style": {"numFmt": "#,##0.000000"}})).unwrap();
+        assert!(col(&s, 0).0 > default, "A widens for 1,234,567.891000, as Excel's Format Cells does");
+        assert!(!col(&s, 0).1);
+    }
+
+    /// 演習 excel-cell-input：学習者が B3 に 2026/11/10 と打つと、既定の幅の列 B は収まる幅まで広がる。
+    /// Undo で値と一緒に幅も戻る。
+    #[test]
+    fn typing_a_date_widens_a_column_nobody_sized() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        let (default, _) = col(&s, 1);
+        s.execute("cell.set", json!({"cell": "B3", "input": "2026/11/10"})).unwrap();
+        let text = s.execute("cell.get", json!({"cell": "B3"})).unwrap()["text"].as_str().unwrap().to_string();
+        let (w, custom) = col(&s, 1);
+        assert!(w > default && w >= approx_text_width(&text, gridcraft_model::DEFAULT_FONT_SIZE, false) + 5.0, "{text}: {w}");
+        assert!(!custom, "広げた幅は手で決めた幅ではない");
+        s.execute("cell.set", json!({"cell": "B4", "input": "2026/1/1"})).unwrap();
+        assert_eq!(col(&s, 1).0, w, "狭めはしない");
+        s.execute("edit.undo", json!({})).unwrap();
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(col(&s, 1).0, default, "Undo で幅も戻る");
+        // range.setValues の文字列も打ち込みと同じ。Ctrl+Enter（range.fill）も
+        s.execute("range.setValues", json!({"range": "B2", "values": [["2026/11/10"]]})).unwrap();
+        assert_eq!(col(&s, 1).0, w);
+        s.execute("selection.set", json!({"range": "D1:D2"})).unwrap();
+        s.execute("range.fill", json!({"input": "2026/11/10"})).unwrap();
+        assert_eq!(col(&s, 3).0, w);
+    }
+
+    #[test]
+    fn entries_that_do_not_widen() {
+        let mut s = crate::Session::new();
+        s.new_workbook();
+        let (default, _) = col(&s, 0);
+        // 手で決めた幅（既定と同じ幅でも）は広げない
+        s.execute("home.columnWidth", json!({"cols": "A:A", "width": default})).unwrap();
+        s.execute("cell.set", json!({"cell": "A1", "input": "2026/11/10"})).unwrap();
+        assert_eq!(col(&s, 0), (default, true));
+        // 文字列は隣へはみ出す。標準の数値は丸めて収める
+        s.execute("cell.set", json!({"cell": "B1", "input": "a long piece of text that spills over"})).unwrap();
+        s.execute("cell.set", json!({"cell": "C1", "input": "1234567890123"})).unwrap();
+        assert_eq!(col(&s, 1).0, default);
+        assert_eq!(col(&s, 2).0, default);
+        // すでに形式の付いたセルに打った数値は広げない（#1077 の観察）。日付は形式があっても広げる
+        s.execute("home.numberFormat", json!({"range": "D1:E1", "format": "#,##0.00"})).unwrap();
+        s.execute("cell.set", json!({"cell": "D1", "input": "1234567890"})).unwrap();
+        assert_eq!(col(&s, 3).0, default);
+        // 数値のまま渡した値は打ち込みではないので広げない
+        s.execute("range.setValues", json!({"range": "F1", "values": [[46336, 0.123456789]]})).unwrap();
+        assert_eq!(col(&s, 5).0, default);
+        // 結合セル・縮小して全体を表示・非表示の列は広げない
+        s.execute("home.mergeCenter", json!({"range": "H1:I1"})).unwrap();
+        s.execute("cell.set", json!({"cell": "H1", "input": "2026/11/10 12:34"})).unwrap();
+        assert_eq!(col(&s, 7).0, default);
+        s.execute("home.formatCells", json!({"range": "J1", "style": {"align": {"shrink": true}}})).unwrap();
+        s.execute("cell.set", json!({"cell": "J1", "input": "2026/11/10 12:34"})).unwrap();
+        assert_eq!(col(&s, 9).0, default);
+        s.execute("home.hideColumns", json!({"cols": "K:K"})).unwrap();
+        s.execute("cell.set", json!({"cell": "K1", "input": "2026/11/10 12:34"})).unwrap();
+        assert_eq!(col(&s, 10).0, 0.0);
+    }
 
     #[test]
     fn cells_in_a_table_are_not_merged() {

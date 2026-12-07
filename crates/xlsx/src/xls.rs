@@ -230,11 +230,13 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
             size: sized.then_some(px),
             // COLINFO の幅（1/256 文字）を文字数のまま持つ（xlsx の `col@width` と同じ）
             width: sized.then_some((f64::from(c.width) / 256.0) as f32),
+            // fUserSet：手で決めた幅。craft-xls は fBestFit を出さないので、AutoFit した幅も手で決めた幅として読み、
+            // 数値に合わせて広げずに幅を保つ（#1077）
+            custom: c.custom_width,
             hidden: c.hidden,
             outline: c.outline,
             collapsed: c.collapsed,
             style: c.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
-            ..LineInfo::default()
         };
         if info != LineInfo::default() {
             sheet.cols.insert(u32::from(col), info);
