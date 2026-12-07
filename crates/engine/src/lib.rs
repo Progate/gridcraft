@@ -362,6 +362,14 @@ impl DocState {
     pub fn is_dirty(&self) -> bool {
         !Arc::ptr_eq(&self.wb, &self.saved)
     }
+    /// 最終版としてファイルに書かれていて、いまも最終版のまま（Mark as Final を解除していない）か。
+    ///
+    /// Excel では最終版のブックは読み取り専用になるので、自動保存はこの間は書かない。この画面で
+    /// 最終版にしたばかりのブックは、ファイル（`saved`）がまだ最終版でないので false になり、
+    /// 最終版の印がファイルに届くまでは保存できる。
+    pub fn is_final_as_saved(&self) -> bool {
+        gridcraft_xlsx::is_marked_final(&self.wb) && gridcraft_xlsx::is_marked_final(&self.saved)
+    }
     pub fn sheet_index(&self) -> usize {
         self.wb.active_sheet()
     }

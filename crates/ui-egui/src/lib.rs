@@ -79,6 +79,7 @@ mod clock;
 mod services;
 mod state;
 
+pub use app::AutoSaveBlock;
 pub use clock::{monotonic_ms, now_ms};
 pub use services::{Chrome, Inbox, Services};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
@@ -108,7 +109,11 @@ pub struct UiState {
     pub highlight_active_row: bool,
     /// AutoSave (the title-bar switch): save saved-to-file .xlsx workbooks shortly after every
     /// change. A preference like the rest of this struct — it stays on across restarts (#1901).
+    /// 実際にオンかどうかは [`SheetApp::autosave_enabled`] が `autosave_chosen` と包む側の既定から決める。
     pub autosave: bool,
+    /// 自動保存のスイッチを使う人が自分で切り替えたか。切り替えていなければ、包む側の既定
+    /// （[`SheetApp::set_autosave_default`]、BrowserOS ではオン）が `autosave` より優先される
+    pub autosave_chosen: bool,
     /// Commands added to the Quick Access Toolbar (Add to Quick Access Toolbar), in order.
     pub qat: Vec<String>,
     /// Customize Quick Access Toolbar ▸ Show Below the Ribbon.
@@ -163,6 +168,7 @@ impl Default for UiState {
             autocomplete: true,
             highlight_active_row: false,
             autosave: false,
+            autosave_chosen: false,
             qat: vec![],
             qat_below: false,
             recent: vec![],
@@ -365,6 +371,8 @@ pub struct SheetApp {
     pub native_windows: bool,
     /// View › Arrange All's layout and windows, waiting for the native windows to move.
     pub arrange_windows: Option<(String, Vec<u64>)>,
+    /// 自動保存の、実行中だけの状態（対象のブック、最後に変わった時刻）
+    pub(crate) autosave: app::AutoSave,
     /// The update check, the startup prompt and a running self-update (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     updates_rt: updates_ui::Runtime,

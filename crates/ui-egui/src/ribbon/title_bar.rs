@@ -49,13 +49,22 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             ui.add_space(TITLE_LEFT_PAD);
             // AutoSave toggle (saves after each change when the workbook has a file).
             ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
-            let on = app.ui.autosave;
+            // M365 と同じく、自動保存できないブック（［開く］で開いた・CSV・最終版）ではスイッチがオフに見える。
+            // 押すと設定は切り替わるが、そのブックがオンに見えないので、理由をヒントで伝える
+            let on = app.autosave_on_for_active();
+            let hint = match app.session.active().and_then(|d| app.autosave_block(d.uid)).filter(|_| app.autosave_enabled()) {
+                Some(crate::AutoSaveBlock::Final) => "This workbook is marked as final, so it is not saved automatically.",
+                Some(crate::AutoSaveBlock::NotTarget | crate::AutoSaveBlock::NotWorkbook) => {
+                    "AutoSave is off for this file. Save it as an Excel workbook (Save As) to save it automatically."
+                }
+                None => "AutoSave: save after every change (workbooks saved to a file)",
+            };
             let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
             ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
             ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
             let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
             ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
-            if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
+            if resp.on_hover_text(app.ui.language.tr(hint)).clicked() {
                 app.toggle_autosave();
             }
             ui.add_space(6.0);

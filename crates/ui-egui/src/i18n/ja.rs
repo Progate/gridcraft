@@ -1161,6 +1161,11 @@ pub(super) const DIALOGS: &[(&str, &str)] = &[
     ("Fit selection", "選択範囲に合わせる"),
     ("All sheets", "すべてのシート"),
     ("AutoSave: save after every change (workbooks saved to a file)", "自動保存: 変更のたびに保存します (ファイルに保存したブック)"),
+    ("This workbook is marked as final, so it is not saved automatically.", "このブックは最終版なので、自動では保存しません。"),
+    (
+        "AutoSave is off for this file. Save it as an Excel workbook (Save As) to save it automatically.",
+        "このファイルは自動保存しません。[名前を付けて保存] で Excel ブックとして保存すると、自動で保存します。",
+    ),
     ("Convert to Number", "数値に変換"),
     ("Duplicate", "複製"),
     ("Error checking options", "エラー チェック オプション"),
