@@ -1163,6 +1163,16 @@ pub(super) const DIALOGS: &[(&str, &str)] = &[
     ("AutoSave: save after every change (workbooks saved to a file)", "自動保存: 変更のたびに保存します (ファイルに保存したブック)"),
     ("This workbook is marked as final, so it is not saved automatically.", "このブックは最終版なので、自動では保存しません。"),
     (
+        "This file was changed in another window, so AutoSave stopped. Save (Ctrl+S) to overwrite it.",
+        "このファイルは別の窓で変更されたので、自動保存を止めました。保存（Ctrl+S）で上書きできます。",
+    ),
+    ("Finish editing the cell (press Enter), then try again.", "セルの入力を確定してから（Enter キー）、もう一度お試しください。"),
+    (
+        "Click outside the text box to finish editing it, then try again.",
+        "テキスト ボックスの外をクリックして入力を確定してから、もう一度お試しください。",
+    ),
+    ("Close the dialog, then try again.", "ダイアログを閉じてから、もう一度お試しください。"),
+    (
         "AutoSave is off for this file. Save it as an Excel workbook (Save As) to save it automatically.",
         "このファイルは自動保存しません。[名前を付けて保存] で Excel ブックとして保存すると、自動で保存します。",
     ),
