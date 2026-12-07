@@ -693,7 +693,7 @@ pub fn validation_alert(app: &mut SheetApp, ctx: &egui::Context) {
     if let Some(answer) = answer
         && let Err(e) = app.answer_validation_alert(answer)
     {
-        app.message = Some(("GridCraft".into(), e));
+        app.message = Some((crate::app_name().into(), e));
     }
 }
 

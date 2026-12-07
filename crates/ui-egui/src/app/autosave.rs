@@ -365,7 +365,7 @@ impl SheetApp {
         if self.autosave_pending().contains(&uid)
             && let Err(e) = self.autosave_write(uid, crate::monotonic_ms())
         {
-            self.message = Some(("GridCraft".into(), e));
+            self.message = Some((crate::app_name().into(), e));
         }
     }
 }

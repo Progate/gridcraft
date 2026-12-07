@@ -9,6 +9,7 @@ description = "GridCraft's confined launcher for helper processes: Landlock and 
 workspace = true
 
 [dependencies]
+gridcraft-core = { workspace = true }
 thiserror = { workspace = true }
 
 # The confinement layers' system calls sit behind these crates' safe APIs; GridCraft's own code

@@ -31,6 +31,13 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
 - **Number formats and entered dates widen columns nobody sized by hand** (`widen_columns_for`), as Excel does: upstream's
   #1077 (ribbon and Format Cells number formats), plus typed entries that are dates or times or that typing gave a
   format (`cell.set`, `range.fill`, strings in `range.setValues`). Paste and AutoFill don't widen; see `docs/decisions.md`.
+- **The app's display name is set by the host** (`gridcraft_core::set_app_name`, re-exported as
+  `gridcraft_engine::core::set_app_name` and `gridcraft_ui_egui::set_app_name`). Every name shown to the user (message
+  box titles, About and Account, ribbon tips, error messages, the solver report heading, `INFO("osversion")`, the PDF
+  creator, the PivotTable's `refreshedBy`) comes from `app_name()`, and the translations write it as `{app}`.
+  `@progate/browser-sheet` sets it, so learners never see the upstream name. The default stays GridCraft.
+  The application name a saved workbook records (`docProps/app.xml`) comes from it too.
+  `tests/app_display_name.rs` scans the sources so no new literal name slips in.
 - **AutoSave works as in Microsoft 365 with a OneDrive workbook** (`crates/ui-egui/src/app/autosave.rs`). It saves a
   few seconds after editing stops (and leaves a gap between saves), to the workbook's current path in its own
   package kind (.xlsx, .xlsm, .xltx, .xltm). It writes only the workbooks the app was started with and the ones

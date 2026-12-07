@@ -123,7 +123,10 @@ fn suggestions(w: &str) -> Vec<String> {
 
 fn spelling(s: &mut Session, p: &Json) -> Result<Json> {
     if dictionary().is_empty() {
-        return Err(EngineError::Other("No dictionary is available on this system (GridCraft uses the system word list).".into()));
+        return Err(EngineError::Other(format!(
+            "No dictionary is available on this system ({} uses the system word list).",
+            gridcraft_core::app_name()
+        )));
     }
     let si = target_sheet(s, p)?;
     let d = s.doc()?;

@@ -410,7 +410,7 @@ fn name_box(app: &mut SheetApp, ui: &mut egui::Ui, t: &Tokens) -> Rect {
             if !target.is_empty() && target != shown {
                 // A place to go, or a new workbook-scope name for the selection (`edit.nameBox`).
                 if let Err(e) = app.run("edit.nameBox", json!({"text": target})) {
-                    app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
+                    app.message = Some((crate::app_name().into(), crate::clean_error(&e)));
                 }
                 app.grid.ensure_visible = true;
             }

@@ -2285,6 +2285,7 @@ name = "gridcraft-pdf"
 version = "0.19.1"
 dependencies = [
  "epaint_default_fonts",
+ "gridcraft-core",
  "skrifa",
  "subsetter",
 ]
@@ -2293,6 +2294,7 @@ dependencies = [
 name = "gridcraft-sandbox"
 version = "0.19.1"
 dependencies = [
+ "gridcraft-core",
  "landlock",
  "libc",
  "nix",
@@ -2325,6 +2327,7 @@ dependencies = [
  "web-sys",
  "web-time",
  "zbus",
+ "zip 3.0.0",
 ]
 
 [[package]]

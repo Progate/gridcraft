@@ -61,7 +61,7 @@ impl SheetApp {
         updates_ui::start(self, true);
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
-            self.message = Some(("GridCraft".into(), "The web version is always the latest release.".into()));
+            self.message = Some((crate::app_name().into(), "The web version is always the latest release.".into()));
         }
     }
 

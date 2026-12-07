@@ -602,7 +602,12 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, slicer_id: O
         }
         _ => s.push_str(" saveData=\"0\""),
     }
-    s.push_str(" refreshOnLoad=\"1\" refreshedBy=\"GridCraft\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
+    // refreshedBy は Excel の［ピボットテーブルのオプション］に出るので、アプリの名前を入れる
+    let _ = write!(
+        s,
+        " refreshOnLoad=\"1\" refreshedBy=\"{}\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">",
+        crate::xml::esc_attr(gridcraft_core::app_name())
+    );
     let _ = write!(s, "<cacheSource type=\"worksheet\">{}</cacheSource>", c.source_xml);
     let _ = write!(s, "<cacheFields count=\"{}\">", c.fields.len());
     for f in &c.fields {

@@ -176,22 +176,25 @@ use unsupported as platform;
 mod unsupported {
     use super::{Command, OsString, Path, Result, SandboxError, Support, policy::Checked};
 
-    const WHY: &str = "GridCraft confines programs on Linux and macOS only";
+    /// 断る理由。アプリの名前を学習者に見せないように、名前は `gridcraft_core::app_name` から入れる
+    fn why() -> String {
+        format!("{} confines programs on Linux and macOS only", gridcraft_core::app_name())
+    }
 
     pub fn support() -> Support {
-        Support::Unsupported(WHY.into())
+        Support::Unsupported(why())
     }
 
     pub fn command(_: &Checked, _: &Path, _: &[OsString]) -> Result<Command> {
-        Err(SandboxError::Unsupported(WHY.into()))
+        Err(SandboxError::Unsupported(why()))
     }
 
     pub fn confine(_: &Checked, _: u32, _: &[OsString]) -> Result<()> {
-        Err(SandboxError::Unsupported(WHY.into()))
+        Err(SandboxError::Unsupported(why()))
     }
 
     pub fn exec(_: &Path, _: &[OsString]) -> Result<std::convert::Infallible> {
-        Err(SandboxError::Unsupported(WHY.into()))
+        Err(SandboxError::Unsupported(why()))
     }
 }
 
