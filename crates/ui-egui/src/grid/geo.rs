@@ -51,7 +51,7 @@ impl SheetLines {
     pub fn of(sh: &Sheet) -> SheetLines {
         SheetLines {
             ri: Arc::new(LineIndex::new(&sh.rows, sh.default_row_height, MAX_ROWS)),
-            ci: Arc::new(LineIndex::new(&sh.cols, sh.default_col_width, MAX_COLS)),
+            ci: Arc::new(sh.col_index()),
             row_outline: Arc::new(crate::outline::Axis::of(sh, true)),
             col_outline: Arc::new(crate::outline::Axis::of(sh, false)),
             used: sh.used_range(),

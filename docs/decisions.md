@@ -127,3 +127,57 @@ so there the caps and the fuzzed input space are the protection. `crates/math/te
 gate on every test run, so a version bump has to pass it. RaTeX positions glyphs with KaTeX
 font metrics; GridCraft never bundles the KaTeX fonts, so glyphs are drawn with system fonts
 and a glyph no font has is drawn as a `[?]` box.
+
+## 列の幅は文字数で持ち、画面の書体の数字の幅で px にする
+
+Excel の列の幅は、ブックの標準のスタイルの書体の数字 0〜9 の最大の幅（MDW）を単位にした文字数で、
+画面の px はその書体の MDW から求める（ECMA-376 Part 1 §18.3.1.13 の `col@width`：
+px = Truncate(((256 × width + Truncate(128 / MDW)) / 256) × MDW)）。既定の列は 8 文字（`baseColWidth`）に
+余白を足して 8px の倍数に切り上げた幅で、Calibri 11pt（MDW 7px）で 64px、日本語の Excel の游ゴシック 11pt
+（MDW 8px）で 72px になる。
+
+GridCraft は列の幅を Calibri の 7px で換算した px で持ち、そのまま画面に使っていた。セルを描く書体が
+Calibri より広い（Calibri が無い環境で日本語の UI が Noto Sans JP で描くと数字は 9.3px）と、Excel では
+収まる日付が #### になっていた（Excel コースの演習 excel-cell-input の 2026/11/9）。また、日本語の Excel が
+書いた 8.625 文字は 7px の px では 60px になり、書き戻すと 8.5625 文字に変わっていた。
+
+- 列の幅は、ファイルに書かれた文字数（`LineInfo::width`・`Sheet::default_col_stored`）も持ち、そのまま書き戻す。
+  `LineInfo::size`（7px の px）はいままでどおり持ち、文字数はそれと同じ幅を表すときだけ使う。
+- 画面の幅（`Sheet::col_width`・`col_left`・`col_index`）は、UI がセルを描く書体で測った MDW
+  （`Sheet::set_digit_width`）で換算する。標準のスタイルの書体が無い環境では、代わりに描く書体の幅になる。
+  GridCraft は端数のある送り幅で描くので、MDW は数字の送り幅の最大を切り上げた整数にする。四捨五入だと、
+  9.34px の数字が 9px 扱いになり、既定の 8 文字の列に数字 8 個が収まらない。
+- 列の境界のドラッグ・AutoFit・［列の幅］の px は画面の px なので、MDW で文字数にして持つ。［列の幅］
+  ダイアログと CELL("width") の文字数は、画面の px を MDW で割った値（Excel と同じ）。
+- UI の無いエンジン（CLI）は MDW を Excel の既定の書体の 7px とし、幅はいままでと同じ px になる。
+- MDW は表示のための値で、ファイルにも Undo にも入らず、ブックを変更ありにしない。
+
+日付が既定の幅に収まらないときに #### になるのは Excel の仕様なので、そのままにする。
+
+## 表示形式と値の入力で、手で幅を決めていない列を広げる（#1077）
+
+Excel は、手で幅を決めていない列に入った数値が、付いた表示形式のせいで収まらないとき、`####` にせず
+収まる幅まで列を広げる。上流の #1077（f3a7c72b・f30c206a）が Excel 16.0（build 17932、Windows）で観察した
+決まりを取り込み、値を入れたときにも同じ仕組みで広げる。広げる幅は AutoFit と同じ測り方（UI があれば
+セルを描く書体、無ければ見積もり）で、上の「列の幅は文字数で持つ」と同じく画面の書体の数字の幅で文字数にする。
+
+- 手で決めた幅：［列の幅］と境界のドラッグ。既定と同じ幅でも手で決めた幅で、広げず `####` のまま。
+  AutoFit と、ここで広げた幅は自動の幅で、あとでまた広がる。`LineInfo::custom` がこの印で、xlsx では
+  Excel と同じく `customWidth` だけが手で決めた幅、`bestFit` も付いた幅は自動の幅として読み書きする。
+  `.xls` は COLINFO の fUserSet で読む（craft-xls が fBestFit を出さないので、AutoFit した幅も手で決めた幅になる）。
+- 広げる：リボンの表示形式（小数点以下の表示桁数、桁区切り、通貨、パーセント、表示形式の一覧）と、
+  ［セルの書式設定］の表示形式。
+- 広げる：打ち込みの確定（Enter・Tab・矢印・数式バー、`cell.set`）、Ctrl+Enter（`range.fill`）、
+  文字列を打ち込みとして読む `range.setValues` で、入ったのが日付・時刻のとき、または打ち込みで新しく
+  表示形式が付いた数値（標準のセルに打った通貨・パーセント・桁区切り）のとき。
+- 広げない：すでに表示形式の付いたセルに打った、日付でない数値（上流の観察：`Value` で入れた値は広げない）。
+  標準の数値（丸め・指数で収める）、文字列（隣へはみ出す）、数式の結果、結合セル、縮小して全体を表示する
+  セル、非表示の列。`range.setValues` に数値のまま渡した値（打ち込みではなく、形式も付かない）。
+- 広げない：貼り付けとオートフィル。Excel は貼り付けで列の幅を変えない（元の列の幅を使うのは
+  ［元の列幅を保持］を選んだときだけ）。オートフィルは元のセルの表示形式を写すだけで、打ち込みではない。
+  この 2 つは今回 Excel で観察し直してはいない。観察して違えば、ここを直す。
+- 狭めはしない。広げた幅は、その入力と同じ Undo の 1 手で戻る。
+
+日付の打ち込みで広げるのは、学習者が演習（excel-cell-input の B3 に 2026/11/10）で打った値が `####` に
+なって混乱しないためでもある。数字の幅の直しだけでは、日付は 8 文字の既定の列にちょうど収まるかどうかで、
+2026/11/10 のように 1 桁増えると収まらない。

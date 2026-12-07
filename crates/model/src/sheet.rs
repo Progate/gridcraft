@@ -108,7 +108,15 @@ pub struct Sheet {
     pub cols: BTreeMap<u32, LineInfo>,
     pub rows: BTreeMap<u32, LineInfo>,
     /// Default column width and row height in pixels at 96 dpi (a file stores row heights in points).
+    /// 列の幅は Calibri 11pt（数字 7px）で換算した px で、画面の幅は [`Sheet::default_col_px`] が出す。
     pub default_col_width: f32,
+    /// ファイルの標準の列の幅（`defaultColWidth`）の文字数。`default_col_width` と食い違うときは使わない
+    /// （[`LineInfo::width`] と同じ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_col_stored: Option<f32>,
+    /// 画面の書体の数字の幅。列の画面の幅はこれで換算する
+    #[serde(skip)]
+    pub digit_width: DigitWidth,
     pub default_row_height: f32,
     pub merges: Vec<RangeRef>,
     /// Frozen rows and columns (top/left).
@@ -207,7 +215,90 @@ pub const DEFAULT_ROW_HEIGHT: f32 = 20.0;
 /// Column width (points) → characters of the default font's digit width (7 px), without the
 /// cell padding: the value the Column Width dialog shows.
 pub fn points_to_chars(px: f64) -> f64 {
-    if px <= 12.0 { (px / 12.0 * 100.0).round() / 100.0 } else { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 }
+    px_to_chars(px, DEFAULT_DIGIT_WIDTH)
+}
+
+/// Excel の既定の書体（Calibri 11pt）の数字の最大の幅（MDW）。`size` などの列の px はこの幅で換算してある。
+/// 書体の情報が無いとき（UI の無いエンジン）は、画面の幅もこの値で求める。
+pub const DEFAULT_DIGIT_WIDTH: f64 = 7.0;
+
+/// 列の幅の文字数（xlsx の `col@width`、余白込み）を、数字の幅 `mdw` の書体での px にする。
+/// ECMA-376 Part 1 §18.3.1.13 の式：Truncate(((256 × width + Truncate(128 / MDW)) / 256) × MDW)。
+pub fn stored_width_to_px(width: f64, mdw: f64) -> f32 {
+    if !width.is_finite() || width <= 0.0 || mdw.is_nan() || mdw <= 0.0 {
+        return 0.0;
+    }
+    let width = width.min(255.0);
+    (((256.0 * width + (128.0 / mdw).trunc()) / 256.0) * mdw).trunc() as f32
+}
+
+/// px（数字の幅 `mdw` の書体）を、Excel が書く列の幅の文字数にする（[`stored_width_to_px`] の逆）。
+/// 表示の文字数（[`px_to_chars`]）から Truncate([{文字数} × MDW + 5] / MDW × 256) / 256 で求め、
+/// それで同じ px に戻らないとき（端数の px）は、その px になるいちばん小さい文字数にする。
+pub fn px_to_stored_width(px: f32, mdw: f64) -> f64 {
+    let px = (px.max(0.0) as f64).round().min(1790.0);
+    let back = |w: f64| stored_width_to_px(w, mdw) as f64;
+    let chars = px_to_chars(px, mdw);
+    let w = ((chars * mdw + 5.0) / mdw * 256.0).trunc() / 256.0;
+    if back(w) == px {
+        return w;
+    }
+    let s = (px * 256.0 / mdw - (128.0 / mdw).trunc()).ceil().max(0.0);
+    s / 256.0
+}
+
+/// 列の px を、［列の幅］ダイアログが出す文字数（余白を除いた、数字 `mdw` px の何個分か）にする。
+pub fn px_to_chars(px: f64, mdw: f64) -> f64 {
+    let mdw = if mdw > 0.0 { mdw } else { DEFAULT_DIGIT_WIDTH };
+    let unit = mdw + 5.0;
+    if px <= unit { (px / unit * 100.0).round() / 100.0 } else { ((px - 5.0) / mdw * 100.0 + 0.5).trunc() / 100.0 }
+}
+
+/// ［列の幅］ダイアログの文字数を、Excel が書く列の幅の文字数（余白込み）にする。
+pub fn chars_to_stored_width(chars: f64, mdw: f64) -> f64 {
+    let mdw = if mdw > 0.0 { mdw } else { DEFAULT_DIGIT_WIDTH };
+    if chars <= 0.0 {
+        return 0.0;
+    }
+    if chars < 1.0 {
+        return px_to_stored_width((chars * (mdw + 5.0)).round() as f32, mdw);
+    }
+    ((chars * mdw + 5.0) / mdw * 256.0).trunc() / 256.0
+}
+
+/// ファイルに標準の幅が無いときの既定の列の px：`baseColWidth`（8 文字）に余白を足し、8px の倍数に
+/// 切り上げる。Excel の既定の列が Calibri（数字 7px）で 64px、游ゴシック（数字 8px）で 72px になるのはこの式。
+pub fn base_col_width_to_px(base: f64, mdw: f64) -> f32 {
+    (((base * mdw + 5.0) / 8.0).ceil() * 8.0) as f32
+}
+
+/// 画面の書体の数字の最大の幅（MDW）。UI が書体を測ってシートごとに入れる（[`Sheet::set_digit_width`]）。
+/// ファイルにもブックの比較にも入らない、表示のための値なので、比べるときは常に等しいとする。
+#[derive(Debug, Default)]
+pub struct DigitWidth(std::sync::atomic::AtomicU32);
+
+impl DigitWidth {
+    /// 入っている幅。まだ入っていなければ [`DEFAULT_DIGIT_WIDTH`]
+    pub fn get(&self) -> f64 {
+        let bits = self.0.load(Ordering::Relaxed);
+        if bits == 0 { DEFAULT_DIGIT_WIDTH } else { f32::from_bits(bits) as f64 }
+    }
+    fn set(&self, mdw: f32) {
+        let bits = if mdw.is_finite() && mdw > 0.0 { mdw.to_bits() } else { 0 };
+        self.0.store(bits, Ordering::Relaxed);
+    }
+}
+
+impl Clone for DigitWidth {
+    fn clone(&self) -> Self {
+        DigitWidth(std::sync::atomic::AtomicU32::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl PartialEq for DigitWidth {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl Sheet {
@@ -228,6 +319,8 @@ impl Sheet {
             cols: BTreeMap::new(),
             rows: BTreeMap::new(),
             default_col_width: DEFAULT_COL_WIDTH,
+            default_col_stored: None,
+            digit_width: DigitWidth::default(),
             default_row_height: DEFAULT_ROW_HEIGHT,
             merges: vec![],
             freeze: None,
@@ -507,12 +600,89 @@ impl Sheet {
         if self.has_filter_button(c) { (12.5 * 96.0 / 72.0) / (self.zoom as f32 / 100.0).clamp(0.1, 1.0) } else { 0.0 }
     }
 
+    /// 列の画面の幅（px）。Excel と同じく、列の幅は文字数で持ち、画面の書体の数字の幅
+    /// （[`Sheet::set_digit_width`]）で px に換算する。数字の幅が Calibri と同じ 7px なら、持っている px のまま。
     pub fn col_width(&self, col: u32) -> f32 {
         match self.cols.get(&col) {
             Some(i) if i.hidden => 0.0,
-            Some(LineInfo { size: Some(w), .. }) => *w,
-            _ => self.default_col_width,
+            Some(info) if info.size.is_some() => self.line_px(info),
+            _ => self.default_col_px(),
         }
+    }
+
+    /// 画面の書体の数字の最大の幅（px）
+    pub fn digit_width(&self) -> f64 {
+        self.digit_width.get()
+    }
+
+    /// 画面の書体の数字の最大の幅を入れる。表示のための値で、ブックを変更ありにしない（`&self` で入れる）。
+    pub fn set_digit_width(&self, mdw: f32) {
+        self.digit_width.set(mdw);
+    }
+
+    /// 数字の幅が既定（7px）と違うか。同じなら px の換算をしない（いままでと同じ px のまま）
+    fn scaled(&self) -> bool {
+        (self.digit_width() - DEFAULT_DIGIT_WIDTH).abs() > f64::EPSILON
+    }
+
+    /// 幅を持つ列の画面の幅
+    fn line_px(&self, info: &LineInfo) -> f32 {
+        match (info.size, self.scaled()) {
+            (Some(size), false) => size,
+            (Some(_), true) => info.stored_width().map_or(0.0, |w| stored_width_to_px(w, self.digit_width())),
+            (None, _) => self.default_col_px(),
+        }
+    }
+
+    /// 標準の列の画面の幅。ファイルに標準の幅が無ければ、Excel と同じく 8 文字に余白を足して 8px の倍数に
+    /// 切り上げる（Calibri で 64px、数字 8px の書体で 72px）。
+    pub fn default_col_px(&self) -> f32 {
+        if !self.scaled() {
+            return self.default_col_width;
+        }
+        let mdw = self.digit_width();
+        match self.default_col_stored {
+            Some(w) if stored_width_to_px(w as f64, DEFAULT_DIGIT_WIDTH) == self.default_col_width => stored_width_to_px(w as f64, mdw),
+            _ if self.default_col_width == DEFAULT_COL_WIDTH => base_col_width_to_px(8.0, mdw),
+            _ => stored_width_to_px(px_to_stored_width(self.default_col_width, DEFAULT_DIGIT_WIDTH), mdw),
+        }
+    }
+
+    /// 列の幅を画面の px で入れる（列の境界のドラッグ、AutoFit、数値に合わせて広げるとき）。画面の書体の
+    /// 数字の幅で文字数にし、その文字数を持つ。
+    pub fn set_col_px(&mut self, col: u32, px: f32) {
+        let mdw = self.digit_width();
+        let scaled = self.scaled();
+        let e = self.cols.entry(col).or_default();
+        if scaled {
+            let w = px_to_stored_width(px, mdw);
+            e.size = Some(stored_width_to_px(w, DEFAULT_DIGIT_WIDTH));
+            e.width = Some(w as f32);
+        } else {
+            e.size = Some(px);
+            e.width = None;
+        }
+    }
+
+    /// 列の幅を、ファイルに書く文字数（余白込み）で入れる
+    pub fn set_col_stored(&mut self, col: u32, width: f64) {
+        let e = self.cols.entry(col).or_default();
+        e.size = Some(stored_width_to_px(width, DEFAULT_DIGIT_WIDTH));
+        e.width = Some(width as f32);
+    }
+
+    /// ［列の幅］ダイアログと CELL("width") が出す、列の幅の文字数（画面の書体の数字の何個分か）
+    pub fn col_chars(&self, col: u32) -> f64 {
+        px_to_chars(self.col_width(col) as f64, self.digit_width())
+    }
+
+    /// 列の位置を引く索引（画面の幅）
+    pub fn col_index(&self) -> LineIndex {
+        if !self.scaled() {
+            return LineIndex::new(&self.cols, self.default_col_width, gridcraft_core::MAX_COLS);
+        }
+        let screen: BTreeMap<u32, LineInfo> = self.cols.iter().map(|(&c, info)| (c, LineInfo { size: Some(self.line_px(info)), ..*info })).collect();
+        LineIndex::new(&screen, self.default_col_px(), gridcraft_core::MAX_COLS)
     }
     pub fn row_height(&self, row: u32) -> f32 {
         match self.rows.get(&row) {
@@ -551,10 +721,11 @@ impl Sheet {
         y
     }
     pub fn col_left(&self, col: u32) -> f64 {
-        let mut x = col as f64 * self.default_col_width as f64;
+        let default = self.default_col_px();
+        let mut x = col as f64 * default as f64;
         for (_, info) in self.cols.range(..col) {
-            let w = if info.hidden { 0.0 } else { info.size.unwrap_or(self.default_col_width) };
-            x += w as f64 - self.default_col_width as f64;
+            let w = if info.hidden { 0.0 } else { self.line_px(info) };
+            x += w as f64 - default as f64;
         }
         x
     }
@@ -563,6 +734,9 @@ impl Sheet {
         line_at(y, self.default_row_height as f64, &self.rows, gridcraft_core::MAX_ROWS)
     }
     pub fn col_at(&self, x: f64) -> u32 {
+        if self.scaled() {
+            return self.col_index().at(x);
+        }
         line_at(x, self.default_col_width as f64, &self.cols, gridcraft_core::MAX_COLS)
     }
 
@@ -719,6 +893,50 @@ fn line_at(pos: f64, default: f64, custom: &BTreeMap<u32, LineInfo>, max: u32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excel_column_width_formulas() {
+        // ECMA-376 §18.3.1.13：Calibri（数字 7px）の 9.140625 文字が 64px、游ゴシック（8px）の 8.625 文字が 69px
+        assert_eq!(stored_width_to_px(9.140625, 7.0), 64.0);
+        assert_eq!(stored_width_to_px(8.625, 8.0), 69.0);
+        // 既定の幅（8 文字 + 余白を 8px の倍数に切り上げ）：Excel の 64px（英語）と 72px（日本語）
+        assert_eq!(base_col_width_to_px(8.0, 7.0), 64.0);
+        assert_eq!(base_col_width_to_px(8.0, 8.0), 72.0);
+        assert!((px_to_chars(64.0, 7.0) - 8.43).abs() < 1e-9);
+        assert!((px_to_chars(72.0, 8.0) - 8.38).abs() < 1e-9);
+        for mdw in [7.0, 8.0, 9.0, 10.0] {
+            for px in 13..400 {
+                let w = px_to_stored_width(px as f32, mdw);
+                assert_eq!(stored_width_to_px(w, mdw), px as f32, "px {px} at {mdw}");
+            }
+        }
+    }
+
+    #[test]
+    fn columns_follow_the_screen_digit_width_and_keep_their_characters() {
+        let mut sh = Sheet::new("Sheet1");
+        sh.set_col_px(1, 100.0);
+        assert_eq!(sh.col_width(1), 100.0, "数字 7px のままなら、いままでと同じ px");
+        assert_eq!(sh.cols.get(&1).and_then(|i| i.width), None);
+        // 数字が 8px の書体で描くと、既定の列は 72px、100px の列（13.57 文字）は広がる
+        sh.set_digit_width(8.0);
+        assert_eq!(sh.default_col_px(), 72.0);
+        assert_eq!(sh.col_width(0), 72.0);
+        assert_eq!(sh.col_width(1), stored_width_to_px(px_to_stored_width(100.0, 7.0), 8.0));
+        assert!((sh.col_chars(0) - 8.38).abs() < 1e-9);
+        assert_eq!(sh.col_left(2), 72.0 + sh.col_width(1) as f64);
+        assert_eq!(sh.col_at(72.0 + 1.0), 1);
+        assert_eq!(sh.col_index().start(2), sh.col_left(2));
+        // 画面の px で入れた幅は、画面の書体の数字の幅で文字数にする
+        sh.set_col_px(3, 120.0);
+        assert_eq!(sh.col_width(3), 120.0);
+        let w = sh.cols.get(&3).and_then(|i| i.stored_width()).unwrap();
+        assert!((px_to_chars(120.0, 8.0) - 14.38).abs() < 1e-9 && (w - 15.00390625).abs() < 1e-9, "{w}");
+        // 表示のための値なので、比べるときは数えない
+        let other = Sheet { digit_width: DigitWidth::default(), ..sh.clone() };
+        assert_eq!(other.cols, sh.cols);
+    }
+
     use crate::cell::Formula;
 
     /// `LineIndex::visible` lists exactly the lines a line-by-line size check shows, for hidden

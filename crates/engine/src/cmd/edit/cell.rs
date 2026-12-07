@@ -106,6 +106,23 @@ pub(crate) fn input_to_cell(input: &str, sheet: usize, at: CellRef, wb: &mut gri
     Ok(Some(Cell { value: parsed.value, formula: None, style, py: None }))
 }
 
+/// Whether typing `input` into a cell is an entry that widens its column (`widen_columns_for`), as
+/// Excel widens a column nobody sized by hand when the entry is confirmed: a date or a time, or a
+/// number typing gave a format it didn't have (a currency amount, a percentage, `1,234` typed into a
+/// General cell). A plain number typed into a cell that already had a format doesn't widen (observed
+/// for #1077), General numbers round to fit and text spills into the next cell, so neither does.
+/// See docs/decisions.md.
+pub(crate) fn entry_widens(wb: &gridcraft_model::Workbook, before: StyleId, cell: &Cell, input: &str) -> bool {
+    if cell.formula.is_some() || !matches!(cell.value, Value::Number(_)) || wb.styles.get(cell.style).num_fmt.as_str() == "General" {
+        return false;
+    }
+    let was_general = wb.styles.get(before).num_fmt.as_str() == "General";
+    let typed_date = gridcraft_core::parse::parse_input_in(input, wb.date_system, wb.region)
+        .format
+        .is_some_and(|code| gridcraft_numfmt::NumberFormat::parse(code).is_date());
+    was_general || typed_date
+}
+
 /// Functions whose result is one of their arguments or a date counted from the first one, so a
 /// formula calling them in a General cell takes the date format of the cell they read.
 const FOLLOWS_ARGUMENT_FORMAT: [&str; 13] =
@@ -218,6 +235,7 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
         return Err(EngineError::Other(m));
     }
     let active_sheet = s.doc()?.wb.active_sheet();
+    let measure = s.text_width.clone();
     edit(s, |cx| {
         if array {
             // Legacy Ctrl+Shift+Enter array formula over the selection, when the selection holds
@@ -244,7 +262,9 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
             cx.touch(sheet, range.start);
             return Ok(Json::Null);
         }
+        let before = cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
         let cell = input_to_cell(&input, sheet, at, &mut cx.wb)?;
+        let widen = cell.as_ref().is_some_and(|c| entry_widens(&cx.wb, before, c, &input));
         let sh = cx.sheet_mut(sheet)?;
         match cell {
             Some(c) => sh.set_cell(at, c),
@@ -256,6 +276,9 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
         cx.touch(sheet, at);
         crate::tables::auto_expand(cx, sheet, RangeRef::cell(at));
         crate::tables::calculated_entry(cx, sheet, at);
+        if widen {
+            crate::cmd::format::widen_columns_for(cx, sheet, &[at], measure.as_ref())?;
+        }
         Ok(Json::Null)
     })?;
     // A reference into another workbook (`=[予算.xlsx]予算!B3`) reads its values now.
@@ -317,8 +340,13 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
     // caller can notice a "05.04.2026" that became a date without reading the file back (#2255).
     let mut converted: Vec<(CellRef, String)> = Vec::new();
     let mut converted_count = 0;
+    let measure = s.text_width.clone();
     edit(s, |cx| {
         let mut formulas = Vec::new();
+        // Strings are read as typed input, so a date (`"2026/11/9"`) or a number that typing formats
+        // widens its column as typing does. Numbers and booleans are stored as they are, with no format
+        // of their own, so they don't.
+        let mut formatted: Vec<CellRef> = Vec::new();
         let mut end = start;
         for (ri, row) in rows.iter().enumerate() {
             let cols: Vec<&Json> = match row.as_array() {
@@ -327,6 +355,7 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
             };
             for (ci, v) in cols.iter().enumerate() {
                 let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
+                let before = cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
                 let input = json_to_input(v);
                 let cell = match v {
                     Json::Number(n) => Some(Cell {
@@ -379,6 +408,9 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                 if cell.as_ref().is_some_and(|c| c.formula.is_some()) && !formulas.iter().any(|f: &CellRef| f.col == at.col) {
                     formulas.push(at);
                 }
+                if matches!(v, Json::String(_)) && cell.as_ref().is_some_and(|c| entry_widens(&cx.wb, before, c, &input)) {
+                    formatted.push(at);
+                }
                 end = CellRef::new(end.row.max(at.row), end.col.max(at.col));
                 let sh = cx.sheet_mut(sheet)?;
                 match cell {
@@ -397,6 +429,7 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
         for at in formulas {
             crate::tables::calculated_entry(cx, sheet, at);
         }
+        crate::cmd::format::widen_columns_for(cx, sheet, &formatted, measure.as_ref())?;
         Ok(())
     })?;
     // A reference into another workbook reads its values now.
@@ -419,7 +452,10 @@ pub(super) fn range_fill(s: &mut Session, p: &Json) -> Result<Json> {
     let ranges = target_ranges(s, p)?;
     let input = str_param(p, "input").unwrap_or("").to_string();
     let origin = s.doc()?.selection.active;
+    let measure = s.text_width.clone();
     edit(s, |cx| {
+        // Ctrl+Enter is typing into every selected cell, so a format typing gives widens columns too.
+        let mut formatted: Vec<CellRef> = Vec::new();
         // Each cell gets what typing the input there gives: the automatic number format where
         // it's General, its own format otherwise, text where it's Text. That depends only on
         // the cell's style, so the input is parsed once per style.
@@ -449,12 +485,16 @@ pub(super) fn range_fill(s: &mut Session, p: &Json) -> Result<Json> {
                     let shifted = gridcraft_formula::adjust::shift_relative(e, at.row as i64 - origin.row as i64, at.col as i64 - origin.col as i64);
                     cell.formula = Some(std::sync::Arc::new(Formula::from_expr(shifted)));
                 }
+                if entry_widens(&cx.wb, style, &cell, &input) {
+                    formatted.push(at);
+                }
                 let sh = cx.sheet_mut(sheet)?;
                 sh.set_cell(at, cell);
                 crate::cmd::data::grow_autofilter(sh, at);
                 cx.touch(sheet, at);
             }
         }
+        crate::cmd::format::widen_columns_for(cx, sheet, &formatted, measure.as_ref())?;
         Ok(Json::Null)
     })
 }

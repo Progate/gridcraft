@@ -15,6 +15,10 @@ impl SheetApp {
         self.fonts_han = Some(theme::HanOrder::of(self.ui.language));
         self.fonts_bound = self.used_fonts();
         self.fonts_seen = self.fonts_key();
+        // 固定の書体（Ubuntu-Light、数字 8.3px）はブックの書体の代わりではないので、列の幅は Excel の
+        // 既定の書体（数字 7px）のまま測る。画面の座標を前提にしたテストが、書体の幅で動かないように。
+        // 描く書体の幅で換算するところを確かめるテストは `measure_digit_width` を true に戻す
+        self.measure_digit_width = false;
     }
 
     /// The font names the open workbooks use: every style's font plus the theme's heading/body
@@ -50,6 +54,31 @@ impl SheetApp {
         self.session.text_width = Some(std::sync::Arc::new(move |text, font, exact| theme::cell_text_width(&ctx, text, font, exact)));
         // PDF export embeds a cell's own font when the catalog has it.
         self.session.font_files = Some(std::sync::Arc::new(crate::fonts::files_for));
+    }
+
+    /// 開いているブックのシートに、画面の書体の数字の最大の幅（MDW）を入れる。列の幅は Excel と同じく
+    /// 文字数で持ち、画面の px にはこの幅で換算する（`Sheet::col_width`）。
+    ///
+    /// Excel の MDW は、ブックの標準のスタイルの書体の数字 0〜9 の最大の送り幅である。GridCraft は
+    /// その書体が無ければ別の書体（日本語の UI では Noto Sans JP など）で描くので、描く書体で測る。
+    /// Calibri の 7px を前提にした px のままだと、Excel で収まる日付が、幅の広い書体では #### になる。
+    /// 書体が入る前（`fonts_ready` でない間）に測ると、仮の見積もりの幅になるので入れない。
+    pub(super) fn apply_digit_width(&mut self, ctx: &egui::Context) {
+        // 画面を一度も描いていない（`logic` だけが回った）間は、egui に書体がまだ無く、測ると止まる
+        if !self.measure_digit_width || !self.fonts_ready || self.fonts_rebind || ctx.cumulative_pass_nr() == 0 {
+            return;
+        }
+        for d in self.session.documents() {
+            let font = &d.wb.styles.get(gridcraft_engine::model::StyleId::DEFAULT).font;
+            let mdw = ('0'..='9').map(|c| theme::cell_text_width(ctx, &c.to_string(), font, true)).fold(0.0f32, f32::max);
+            // Excel の MDW は整数の px で、N 文字の幅には数字が N 個収まる。GridCraft は端数のある送り幅で
+            // 描くので、切り上げた幅にする（`round` だと 9.34px の数字が 9px 扱いになり、既定の 8 文字の列に
+            // 数字 8 個が収まらない）
+            let mdw = mdw.ceil().max(1.0);
+            for sh in &d.wb.sheets {
+                sh.set_digit_width(mdw);
+            }
+        }
     }
 
     /// Applies the font gates: a language Han-order change, startup/prepared fonts and workbook

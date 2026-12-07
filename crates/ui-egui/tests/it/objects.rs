@@ -62,7 +62,12 @@ fn fixture() -> (Harness, Objects) {
                 app.logic(&ctx);
                 app.ui(ui);
             },
-            SheetApp::new(s, Default::default()),
+            {
+                let mut app = SheetApp::new(s, Default::default());
+                // 置いた物の重なりは既定の列幅（数字 7px）で組んである。描く書体の数字の幅で列が広がらないように
+                app.measure_digit_width = false;
+                app
+            },
         );
     h.run_steps(4);
     (h, objs)

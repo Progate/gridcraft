@@ -29,6 +29,14 @@ fn sqref(ranges: &[RangeRef]) -> String {
     ranges.iter().map(|r| r.a1()).collect::<Vec<_>>().join(" ")
 }
 
+/// 標準の列の幅の文字数：ファイルから読んだ文字数（`default_col_stored`）が今の幅と同じならそのまま
+fn default_col_stored_width(sheet: &gridcraft_model::Sheet) -> f64 {
+    match sheet.default_col_stored {
+        Some(w) if crate::tables::col_width_to_px(w as f64) == sheet.default_col_width => w as f64,
+        _ => px_to_col_width(sheet.default_col_width),
+    }
+}
+
 pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (String, Rels) {
     let mut rels = Rels::default();
     let Some(sheet) = wb.sheet(si) else { return (String::new(), rels) };
@@ -133,7 +141,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
     let max_col_outline = sheet.cols.values().map(|r| r.outline).max().unwrap_or(0);
     s.push_str("<sheetFormatPr");
     if (sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01 {
-        let _ = write!(s, " defaultColWidth=\"{}\"", num(px_to_col_width(sheet.default_col_width)));
+        let _ = write!(s, " defaultColWidth=\"{}\"", num(default_col_stored_width(sheet)));
     }
     let _ = write!(s, " defaultRowHeight=\"{}\"", num(px_to_pt(sheet.default_row_height)));
     if (sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01 {
@@ -153,16 +161,19 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
         let mut run: Option<(u32, u32, LineInfo)> = None;
         let flush = |s: &mut String, r: (u32, u32, LineInfo)| {
             let (a, b, i) = r;
-            let w = i.size.unwrap_or(sheet.default_col_width);
-            let _ = write!(s, "<col min=\"{}\" max=\"{}\" width=\"{}\"", a + 1, b + 1, num(px_to_col_width(w)));
+            // ファイルから読んだ文字数は、そのまま書き戻す（Excel と行き来しても幅が変わらない）
+            let w = i.stored_width().unwrap_or_else(|| px_to_col_width(sheet.default_col_width));
+            let _ = write!(s, "<col min=\"{}\" max=\"{}\" width=\"{}\"", a + 1, b + 1, num(w));
             if let Some(st) = i.style {
                 let _ = write!(s, " style=\"{}\"", sid(st));
             }
             if i.hidden {
                 s.push_str(" hidden=\"1\"");
             }
+            // As Excel writes them: a width that AutoFit or a number format sized is bestFit too, so
+            // it keeps widening when the file is opened again; one set by hand is customWidth only.
             if i.size.is_some() {
-                s.push_str(" customWidth=\"1\"");
+                s.push_str(if i.custom { " customWidth=\"1\"" } else { " bestFit=\"1\" customWidth=\"1\"" });
             }
             if i.outline > 0 {
                 let _ = write!(s, " outlineLevel=\"{}\"", i.outline.min(7));

@@ -256,7 +256,7 @@ pub fn password_hash(pw: &str) -> u64 {
 }
 
 /// Outline grouping info for a row or column.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct LineInfo {
     /// Size in pixels at 96 dpi; `None` = default (rows auto-fit to content).
     pub size: Option<f32>,
@@ -264,9 +264,44 @@ pub struct LineInfo {
     pub outline: u8,
     pub collapsed: bool,
     pub style: Option<crate::style::StyleId>,
-    /// The size was set by the user (rows): automatic heights follow the content.
+    /// The size was set by the user. Rows without it follow their content's height; columns
+    /// without it widen when a number format makes their numbers wider (`home.increaseDecimal`…).
     #[serde(default)]
     pub custom: bool,
+    /// 列の幅を、ファイルに書かれたとおりの文字数（xlsx の `col@width`、余白込み）で持つ。
+    ///
+    /// `size` は Calibri 11pt（数字の幅 7px）で換算した px で、ほかの書体の文字数を px に直すと端数が落ちる
+    /// （日本語の Excel の 8.625 文字は 60px になり、書き戻すと 8.5625 文字になる）。ファイルの文字数を
+    /// そのまま書き戻し、画面では描く書体の数字の幅で換算するために、文字数も持つ。`size` だけを変えた
+    /// 書き手がこれを消し忘れても、`size` と食い違う値は使わない（[`LineInfo::stored_width`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+}
+
+/// `width` は `size` の文字数の控えなので、表す幅（[`LineInfo::stored_width`]）で比べる。控えがあるかどうか
+/// だけが違う 2 つ（ファイルから読んだ列と、同じ幅を px で入れた列）は等しい。
+impl PartialEq for LineInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.hidden == other.hidden
+            && self.outline == other.outline
+            && self.collapsed == other.collapsed
+            && self.style == other.style
+            && self.custom == other.custom
+            && self.stored_width() == other.stored_width()
+    }
+}
+
+impl LineInfo {
+    /// 列の幅（xlsx の `col@width` の文字数）。`width` が `size` と同じ幅を表すならそれを、そうでなければ
+    /// `size` から求めた文字数を返す。`size` が無ければ `None`。
+    pub fn stored_width(&self) -> Option<f64> {
+        let size = self.size?;
+        Some(match self.width {
+            Some(w) if crate::sheet::stored_width_to_px(w as f64, crate::sheet::DEFAULT_DIGIT_WIDTH) == size => w as f64,
+            _ => crate::sheet::px_to_stored_width(size, crate::sheet::DEFAULT_DIGIT_WIDTH),
+        })
+    }
 }
 
 #[cfg(test)]

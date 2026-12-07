@@ -102,6 +102,7 @@ impl SheetApp {
             parked: HashMap::new(),
             native_windows: false,
             arrange_windows: None,
+            measure_digit_width: true,
             autosave: AutoSave::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
@@ -135,6 +136,7 @@ impl SheetApp {
         let open: Vec<u64> = self.session.documents().iter().map(|d| d.uid).collect();
         floating_pictures::forget_closed(ctx, &open);
         self.apply_font_state(ctx);
+        self.apply_digit_width(ctx);
         if let Some(answer) = self.desktop_theme.take_change() {
             self.desktop_dark = Some(answer);
         }

@@ -100,7 +100,7 @@ impl PageGrid {
             data_cols,
             page_order: printed.settings.page_order,
             ri: LineIndex::new(&sh.rows, sh.default_row_height, MAX_ROWS),
-            ci: LineIndex::new(&sh.cols, sh.default_col_width, MAX_COLS),
+            ci: sh.col_index(),
         })
     }
 

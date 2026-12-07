@@ -179,6 +179,8 @@ fn read_sheet_format(e: &El, sheet: &mut Sheet) {
         let px = col_width_to_px(w);
         if px > 0.0 {
             sheet.default_col_width = px;
+            // 文字数のまま持ち、書き戻すときも画面に出すときも、この文字数から求める
+            sheet.default_col_stored = Some(w.min(255.0) as f32);
         }
     } else if let Some(b) = e.attr_f64("baseColWidth") {
         let px = ((b.clamp(0.0, 255.0) * 7.0 + 5.0) / 8.0).ceil() * 8.0;
@@ -650,8 +652,14 @@ fn read_cols(cx: &Ctx<'_>, e: &El, sheet: &mut Sheet, remaining: &mut u64) -> Re
         // A width without `customWidth` that equals the default is just the default.
         if let Some(w) = c.attr_f64("width") {
             let px = col_width_to_px(w);
+            // Excel writes customWidth for every width it stores, and bestFit as well for one that
+            // AutoFit or a number format sized: only customWidth without bestFit was set by hand.
+            info.custom = c.flag("customWidth", false) && !c.flag("bestFit", false);
             if c.flag("customWidth", false) || px != sheet.default_col_width {
                 info.size = Some(px);
+                // 日本語の Excel（游ゴシック、数字 8px）の 8.625 文字のように、7px の px では表せない
+                // 文字数もそのまま持つ（`LineInfo::width`）
+                info.width = Some(w.clamp(0.0, 255.0) as f32);
             }
         }
         info.hidden = c.flag("hidden", false);
