@@ -271,7 +271,7 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
         let sh = cx.sheet_mut(si)?;
         for (c, w) in widths.into_iter().enumerate() {
             if w > sh.col_width(c as u32) {
-                sh.cols.entry(c as u32).or_default().size = Some(w);
+                sh.set_col_px(c as u32, w);
             }
         }
         for (c, h) in src.headers.iter().enumerate() {

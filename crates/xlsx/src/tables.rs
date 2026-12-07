@@ -365,25 +365,12 @@ pub fn file_function_name(name: &str) -> Option<String> {
 
 /// Column width as stored in a file (characters including padding) → model width (px).
 pub fn col_width_to_px(w: f64) -> f32 {
-    if !w.is_finite() || w <= 0.0 {
-        return 0.0;
-    }
-    let w = w.min(255.0);
-    (((256.0 * w + (128.0f64 / 7.0).trunc()) / 256.0) * 7.0).trunc() as f32
+    gridcraft_model::stored_width_to_px(w, gridcraft_model::DEFAULT_DIGIT_WIDTH)
 }
 
 /// Model width (px) → stored column width.
 pub fn px_to_col_width(px: f32) -> f64 {
-    let px = (px.max(0.0) as f64).round().min(1790.0);
-    let back = |w: f64| col_width_to_px(w) as f64;
-    let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
-    if back(w) == px {
-        return w;
-    }
-    // Smallest stored width that reads back as `px`.
-    let s = (px * 256.0 / 7.0 - 18.0).ceil().max(0.0);
-    s / 256.0
+    gridcraft_model::px_to_stored_width(px, gridcraft_model::DEFAULT_DIGIT_WIDTH)
 }
 
 /// Row height in typographic points → model px.

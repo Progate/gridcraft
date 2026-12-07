@@ -1661,3 +1661,44 @@ fn header_footer_dialog_opens_on_the_saved_header_and_footer() {
     let pr = &h.state().session.active().unwrap().wb.active().unwrap().print;
     assert_eq!((pr.header.as_str(), pr.footer.as_str()), ("&CNew", "&CConfidential"));
 }
+
+/// Excel コースの演習（excel-cell-input）の買い物メモ：B2 の 2026/11/9 は、既定の幅の列 B に収まる。
+/// 列の幅は Excel と同じく文字数で持ち、画面の書体の数字の幅で px に換算するので、Calibri の 7px を前提に
+/// した 64px のまま幅の広い書体で描いて #### になることがない。
+#[test]
+fn a_date_fits_the_default_column_width_in_the_font_it_is_drawn_with() {
+    let mut s = blank();
+    s.set_region(gridcraft_engine::core::region::lookup("ja-JP"));
+    s.execute(
+        "range.setValues",
+        // 演習の見出しと品名は日本語だが、テストの固定の書体に仮名・漢字が無いので英字にする
+        json!({"range": "A1", "values": [["No.", "Date", "Time", "Item", "Price", "Shop"], [null, "2026/11/9", null, "Beef", 248, "Midori"]]}),
+    )
+    .unwrap();
+    let want = s.execute("cell.get", json!({"cell": "B2"})).unwrap()["text"].as_str().unwrap().trim().to_string();
+    assert_eq!(want, "2026/11/9");
+    assert!(!s.active().unwrap().wb.active().unwrap().cols.contains_key(&1), "列 B は既定の幅のまま");
+    s.execute("selection.set", json!({"cell": "H8"})).unwrap();
+    let mut app = crate::common::app(s);
+    app.measure_digit_width = true;
+    let h = crate::support::app_harness(app, 4);
+    let sh_width = {
+        let app = h.state();
+        let sh = app.session.active().unwrap().wb.active().unwrap();
+        assert!(sh.digit_width() > gridcraft_engine::model::DEFAULT_DIGIT_WIDTH, "描く書体の数字は Calibri の 7px より広い");
+        sh.col_width(1)
+    };
+    assert!(sh_width > gridcraft_engine::model::DEFAULT_COL_WIDTH, "既定の列は描く書体の数字の幅で広がる: {sh_width}");
+    let texts: Vec<String> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    // 英語の画面は地域も英語（米国）にするので、同じ日付が 11/9/2026 と出る。長さは同じ 9 文字
+    assert!(texts.iter().any(|x| x.trim() == want || x.trim() == "11/9/2026"), "{want} drawn in full: {texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with('#')), "no ####: {texts:?}");
+}

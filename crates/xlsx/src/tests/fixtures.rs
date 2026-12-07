@@ -849,7 +849,33 @@ fn custom_widths_equal_to_the_default_round_trip() {
     let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
     let cols: Vec<_> =
         sheet.child("cols").unwrap().kids("col").map(|c| (c.attr_u32("min"), c.attr_u32("max"), c.flag("customWidth", false))).collect();
-    assert_eq!(cols, [(Some(4), Some(7), true)]);
+    // 書かれた文字数はそのまま書き戻すので、9.08・9.140625・9.2 は別の <col> になる
+    assert_eq!(cols, [(Some(4), Some(5), true), (Some(6), Some(6), true), (Some(7), Some(7), true)]);
+}
+
+/// 日本語の Excel（游ゴシック、数字 8px）が書いた列の幅は、Calibri の 7px では px に表せない文字数を持つ
+/// （8.625 文字は 7px で 60px になり、そこから書き戻すと 8.5625 文字になっていた）。読んだ文字数を
+/// そのまま書き戻し、Excel と行き来しても幅が変わらないこと。
+#[test]
+fn column_widths_written_by_japanese_excel_round_trip_as_characters() {
+    let body = r#"<sheetFormatPr defaultColWidth="8.625" defaultRowHeight="18.75"/>
+      <cols><col min="2" max="2" width="12.625" customWidth="1"/><col min="3" max="3" width="8.625" customWidth="1"/></cols>
+      <sheetData/>"#;
+    let (wb, _) = read_xlsx(&minimal(body, &[], "", "")).unwrap();
+    let s = wb.sheet(0).unwrap();
+    assert_eq!(s.cols.get(&1).and_then(|i| i.stored_width()), Some(12.625));
+    assert_eq!(s.cols.get(&2).and_then(|i| i.stored_width()), Some(8.625));
+    // 画面の書体の数字が 8px なら、Excel の日本語版と同じ px になる
+    s.set_digit_width(8.0);
+    assert_eq!(s.col_width(1), 101.0);
+    assert_eq!(s.col_width(2), 69.0);
+    assert_eq!(s.default_col_px(), 69.0);
+    let bytes = crate::write_xlsx(&wb).unwrap();
+    let mut pkg = crate::package::Package::open(&bytes).unwrap();
+    let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let widths: Vec<_> = sheet.child("cols").unwrap().kids("col").map(|c| c.attr_f64("width")).collect();
+    assert_eq!(widths, [Some(12.625), Some(8.625)]);
+    assert_eq!(sheet.child("sheetFormatPr").and_then(|f| f.attr_f64("defaultColWidth")), Some(8.625));
 }
 
 #[test]

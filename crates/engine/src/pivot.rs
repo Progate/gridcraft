@@ -382,7 +382,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     }
     for (col, wpt) in widths {
         if wpt > shm.col_width(col) && !shm.is_col_hidden(col) {
-            shm.cols.entry(col).or_default().size = Some(wpt);
+            shm.set_col_px(col, wpt);
         }
     }
     if let Some(p) = shm.pivots.get_mut(idx) {

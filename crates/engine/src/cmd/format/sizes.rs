@@ -83,30 +83,51 @@ pub(super) fn row_height(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+/// ［列の幅］：`width` は画面の px、`chars` はダイアログの文字数（画面の書体の数字の何個分か）。
+/// どちらも、Excel と同じく画面の書体の数字の幅で、ファイルに書く文字数にして持つ。
 pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
+    enum Width {
+        Px(f64),
+        Chars(f64),
+    }
     let w = match (f64_param(p, "width"), f64_param(p, "chars")) {
         (Some(w), _) => {
             if !(0.0..=1800.0).contains(&w) {
                 return Err(EngineError::Other("Column width must be between 0 and 1800 pixels.".into()));
             }
-            w
+            Width::Px(w)
         }
         (None, Some(c)) => {
             if !(0.0..=255.0).contains(&c) {
                 return Err(EngineError::Other("Column width must be between 0 and 255 characters.".into()));
             }
-            chars_to_points(c)
+            Width::Chars(c)
         }
         _ => return Err(bad("home.columnWidth", "missing `width` (pixels) or `chars`")),
     };
     let (si, lines) = line_targets(s, p, false)?;
     edit(s, |cx| {
         let sh = cx.sheet_mut(si)?;
+        let mdw = sh.digit_width();
         for (a, b) in lines {
             for c in a..=b {
-                let e = sh.cols.entry(c).or_default();
-                e.size = Some(w as f32);
-                e.hidden = w == 0.0;
+                let zero = match w {
+                    Width::Px(px) => {
+                        sh.set_col_px(c, px as f32);
+                        px == 0.0
+                    }
+                    Width::Chars(n) if (mdw - gridcraft_model::DEFAULT_DIGIT_WIDTH).abs() < f64::EPSILON => {
+                        sh.set_col_px(c, chars_to_points(n) as f32);
+                        n == 0.0
+                    }
+                    Width::Chars(n) => {
+                        sh.set_col_stored(c, gridcraft_model::chars_to_stored_width(n, mdw));
+                        n == 0.0
+                    }
+                };
+                if let Some(e) = sh.cols.get_mut(&c) {
+                    e.hidden = zero;
+                }
             }
         }
         Ok(Json::Null)
@@ -255,8 +276,9 @@ pub(super) fn autofit_cols(s: &mut Session, p: &Json) -> Result<Json> {
         let widths: Vec<(u32, f32)> = maxes.into_iter().filter(|&(_, m)| m > 0.0).map(|(c, m)| (c, m.clamp(8.0, 1785.0))).collect();
         let sh = cx.sheet_mut(si)?;
         for (c, w) in widths {
+            // 測った幅は画面の書体の px なので、その書体の数字の幅で文字数にして持つ
+            sh.set_col_px(c, w.ceil());
             let e = sh.cols.entry(c).or_default();
-            e.size = Some(w.ceil());
             e.hidden = false;
         }
         Ok(Json::Null)
@@ -287,7 +309,11 @@ pub(super) fn default_width(s: &mut Session, p: &Json) -> Result<Json> {
     let w = f64_param(p, "width").ok_or_else(|| bad("home.defaultWidth", "missing `width`"))?;
     let si = target_sheet(s, p)?;
     edit(s, |cx| {
-        cx.sheet_mut(si)?.default_col_width = w.clamp(0.0, 1800.0) as f32;
+        let sh = cx.sheet_mut(si)?;
+        // `width` は画面の px：画面の書体の数字の幅で文字数にし、その文字数を標準の幅として持つ
+        let stored = gridcraft_model::px_to_stored_width(w.clamp(0.0, 1800.0) as f32, sh.digit_width());
+        sh.default_col_width = gridcraft_model::stored_width_to_px(stored, gridcraft_model::DEFAULT_DIGIT_WIDTH);
+        sh.default_col_stored = Some(stored as f32);
         Ok(Json::Null)
     })
 }

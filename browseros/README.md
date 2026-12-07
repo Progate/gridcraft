@@ -22,6 +22,12 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   dependency only off wasm (`cfg(not(target_arch = "wasm32"))`), and the update check (`updates_ui`) is compiled
   out on WASI as on the web. BrowserOS gets new builds through `@progate/browser-sheet`.
 - **The community link can be turned off** (`Chrome::community_links`): the Discord link in the About dialog.
+- **Column widths are characters, drawn with the font's digit width** (`Sheet::col_width`, `Sheet::set_digit_width`,
+  `SheetApp::apply_digit_width`). Upstream keeps widths in pixels of Calibri's 7 px digits and draws them as they are,
+  so a date that fits in Excel shows #### when the cells are drawn with a wider font (Noto Sans JP in the Japanese
+  interface). The width a file stores is kept as characters and written back unchanged, and the screen converts
+  it with the digit width of the font the grid draws with, as Excel does (ECMA-376 §18.3.1.13); see
+  `docs/decisions.md`.
 - **AutoSave works as in Microsoft 365 with a OneDrive workbook** (`crates/ui-egui/src/app/autosave.rs`). It saves a
   few seconds after editing stops (and leaves a gap between saves), to the workbook's current path in its own
   package kind (.xlsx, .xlsm, .xltx, .xltm). It writes only the workbooks the app was started with and the ones

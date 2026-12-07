@@ -373,6 +373,9 @@ pub struct SheetApp {
     pub arrange_windows: Option<(String, Vec<u64>)>,
     /// 自動保存の、実行中だけの状態（対象のブック、最後に変わった時刻）
     pub(crate) autosave: app::AutoSave,
+    /// 列の幅を、セルを描く書体の数字の幅で画面の px に換算する（[`SheetApp::apply_digit_width`]）。
+    /// テストの固定の書体（`use_prepared_fonts`）では false
+    pub measure_digit_width: bool,
     /// The update check, the startup prompt and a running self-update (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     updates_rt: updates_ui::Runtime,

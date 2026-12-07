@@ -127,3 +127,29 @@ so there the caps and the fuzzed input space are the protection. `crates/math/te
 gate on every test run, so a version bump has to pass it. RaTeX positions glyphs with KaTeX
 font metrics; GridCraft never bundles the KaTeX fonts, so glyphs are drawn with system fonts
 and a glyph no font has is drawn as a `[?]` box.
+
+## 列の幅は文字数で持ち、画面の書体の数字の幅で px にする
+
+Excel の列の幅は、ブックの標準のスタイルの書体の数字 0〜9 の最大の幅（MDW）を単位にした文字数で、
+画面の px はその書体の MDW から求める（ECMA-376 Part 1 §18.3.1.13 の `col@width`：
+px = Truncate(((256 × width + Truncate(128 / MDW)) / 256) × MDW)）。既定の列は 8 文字（`baseColWidth`）に
+余白を足して 8px の倍数に切り上げた幅で、Calibri 11pt（MDW 7px）で 64px、日本語の Excel の游ゴシック 11pt
+（MDW 8px）で 72px になる。
+
+GridCraft は列の幅を Calibri の 7px で換算した px で持ち、そのまま画面に使っていた。セルを描く書体が
+Calibri より広い（Calibri が無い環境で日本語の UI が Noto Sans JP で描くと数字は 9.3px）と、Excel では
+収まる日付が #### になっていた（Excel コースの演習 excel-cell-input の 2026/11/9）。また、日本語の Excel が
+書いた 8.625 文字は 7px の px では 60px になり、書き戻すと 8.5625 文字に変わっていた。
+
+- 列の幅は、ファイルに書かれた文字数（`LineInfo::width`・`Sheet::default_col_stored`）も持ち、そのまま書き戻す。
+  `LineInfo::size`（7px の px）はいままでどおり持ち、文字数はそれと同じ幅を表すときだけ使う。
+- 画面の幅（`Sheet::col_width`・`col_left`・`col_index`）は、UI がセルを描く書体で測った MDW
+  （`Sheet::set_digit_width`）で換算する。標準のスタイルの書体が無い環境では、代わりに描く書体の幅になる。
+  GridCraft は端数のある送り幅で描くので、MDW は数字の送り幅の最大を切り上げた整数にする。四捨五入だと、
+  9.34px の数字が 9px 扱いになり、既定の 8 文字の列に数字 8 個が収まらない。
+- 列の境界のドラッグ・AutoFit・［列の幅］の px は画面の px なので、MDW で文字数にして持つ。［列の幅］
+  ダイアログと CELL("width") の文字数は、画面の px を MDW で割った値（Excel と同じ）。
+- UI の無いエンジン（CLI）は MDW を Excel の既定の書体の 7px とし、幅はいままでと同じ px になる。
+- MDW は表示のための値で、ファイルにも Undo にも入らず、ブックを変更ありにしない。
+
+日付が既定の幅に収まらないときに #### になるのは Excel の仕様なので、そのままにする。

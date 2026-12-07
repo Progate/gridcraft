@@ -225,8 +225,11 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
     }
     for (&col, c) in &s.columns {
         let px = col_width_to_px(f64::from(c.width) / 256.0);
+        let sized = c.custom_width || px != sheet.default_col_width;
         let info = LineInfo {
-            size: (c.custom_width || px != sheet.default_col_width).then_some(px),
+            size: sized.then_some(px),
+            // COLINFO の幅（1/256 文字）を文字数のまま持つ（xlsx の `col@width` と同じ）
+            width: sized.then_some((f64::from(c.width) / 256.0) as f32),
             hidden: c.hidden,
             outline: c.outline,
             collapsed: c.collapsed,
@@ -246,6 +249,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
             outline: row.outline,
             collapsed: row.collapsed,
             style: row.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
+            width: None,
         };
         if info != LineInfo::default() {
             sheet.rows.insert(r, info);
