@@ -105,12 +105,7 @@ fn cf_style_json(st: &Json) -> Result<Json> {
 fn check_cf_formula(cmd: &str, what: &str, formula: &str) -> Result<()> {
     // Strip exactly one leading '=', the way the XLSX writer does: a value like '===A1'
     // only parses after several strips and would still be saved unparseable. (#1999 review)
-    let parsed = formula.strip_prefix('=').unwrap_or(formula);
-    // A rule with no formula never applies; the dialog also keeps OK disabled for it.
-    if parsed.trim().is_empty() {
-        return Err(bad(cmd, format!("the {what} formula is empty")));
-    }
-    if gridcraft_formula::parse(parsed).is_err() {
+    if gridcraft_formula::parse(formula.strip_prefix('=').unwrap_or(formula)).is_err() {
         return Err(bad(cmd, format!("invalid {what} formula `{formula}` — it does not parse; Excel would reject the saved file")));
     }
     Ok(())

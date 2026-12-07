@@ -34,10 +34,7 @@ pub(super) fn goal_seek(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, c
     }
     if *confirm {
         match app.run("data.goalSeek", json!({"set": set, "to": to.parse::<f64>().unwrap_or(0.0), "changing": changing})) {
-            Ok(r) => {
-                let text = app.ui.language.tr_fill("Goal Seeking found a solution: {value}", &[("value", &r["value"].to_string())]);
-                app.toast = Some((text, crate::now_ms()));
-            }
+            Ok(r) => app.toast = Some((format!("Goal Seeking found a solution: {}", r["value"]), crate::now_ms())),
             Err(e) => app.message = Some(("Goal Seek".into(), crate::clean_error(&e))),
         }
     }
@@ -530,7 +527,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
     ui.horizontal(|ui| {
         ref_edit(app, ui, d, "newLhs", RefLabel::Named("Constraint Cell Reference"), 130.0);
         let op = text(d, "newOp");
-        egui::ComboBox::from_id_salt("solverOp")
+        craft_ui::ComboBox::from_id_salt("solverOp")
             .selected_text(op.clone())
             .width(60.0)
             .show_ui(ui, |ui| {
@@ -576,7 +573,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
             "evolutionary" => "Evolutionary",
             _ => "GRG Nonlinear",
         };
-        egui::ComboBox::from_id_salt("solverMethod")
+        craft_ui::ComboBox::from_id_salt("solverMethod")
             .selected_text(lang.tr(label(&method)))
             .show_ui(ui, |ui| {
                 for m in ["grg", "simplex", "evolutionary"] {

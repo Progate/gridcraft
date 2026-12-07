@@ -534,7 +534,7 @@ fn combo(ui: &mut egui::Ui, d: &mut Dialog, lang: Language, key: &str, options: 
     let cur = s(&d.values, key).to_string();
     let shown = options.iter().find(|(k, _)| *k == cur).map(|(_, l)| lang.tr(l)).unwrap_or("");
     let mut changed = false;
-    egui::ComboBox::from_id_salt(("cfRule", key)).selected_text(shown).width(width).show_ui(ui, |ui| {
+    craft_ui::ComboBox::from_id_salt(("cfRule", key)).selected_text(shown).width(width).show_ui(ui, |ui| {
         for (k, label) in options {
             if ui.selectable_label(cur == *k, lang.tr(label)).clicked() {
                 d.values.insert(key.into(), json!(k));
@@ -841,7 +841,7 @@ fn icon_section(ui: &mut egui::Ui, d: &mut Dialog, lang: Language) {
                 }
                 let cur = types.get(row).and_then(Json::as_str).unwrap_or("percent").to_string();
                 let shown = options.iter().find(|(k, _)| *k == cur).map(|(_, l)| lang.tr(l)).unwrap_or("");
-                egui::ComboBox::from_id_salt(("cfIconType", row)).selected_text(shown).width(100.0).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt(("cfIconType", row)).selected_text(shown).width(100.0).show_ui(ui, |ui| {
                     for (k, label) in &options {
                         if ui.selectable_label(cur == *k, lang.tr(label)).clicked()
                             && let Some(slot) = types.get_mut(row)

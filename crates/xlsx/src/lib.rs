@@ -18,7 +18,6 @@ mod controls;
 mod crypto;
 mod csv;
 mod drawing;
-mod extlist;
 mod feature_bags;
 mod final_mark;
 mod fmla;
@@ -52,7 +51,7 @@ use gridcraft_core::DateSystem;
 use gridcraft_model::Workbook;
 
 pub use crypto::{DecryptError, check_encryption, decrypt, encrypt};
-pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, sniff_delimiter, write_csv, write_csv_limited, write_tsv};
+pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, sniff_delimiter, write_csv, write_csv_limited};
 pub use final_mark::{is_marked_final, set_marked_final};
 pub use ods::read_ods;
 pub use package::MAX_PART;
@@ -79,13 +78,6 @@ pub enum IoError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReadReport {
     pub warnings: Vec<String>,
-    /// A CSV read: how many records the text has and the most fields one of them has, blank ones
-    /// included, which a paste covers. The sheet's used range holds only the non-empty cells.
-    pub records: u32,
-    pub fields: u32,
-    /// A CSV read: the text has records past a sheet's last row, or fields past its last column,
-    /// which were left out.
-    pub truncated: bool,
 }
 
 impl ReadReport {

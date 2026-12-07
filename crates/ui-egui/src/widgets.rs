@@ -325,7 +325,7 @@ pub fn committed_text(ui: &mut Ui, id: egui::Id, current: &str, width: Option<f3
     let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
     if r.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(draft));
-        return (!crate::framework::escape_pressed(ui.ctx())).then_some(text);
+        return (!ui.input(|i| i.key_pressed(egui::Key::Escape))).then_some(text);
     }
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(draft, text));
@@ -605,28 +605,7 @@ pub fn message_box(app: &mut SheetApp, ctx: &egui::Context) {
     let Some((title, msg)) = app.message.clone() else { return };
     let title = app.ui.language.tr(&title).to_owned();
     let msg = app.ui.language.tr_error(&msg);
-    // Dismissal keys belong to this message, not `Modal` or the dialog underneath; key-repeat and modified
-    // Enter/Escape events are drained up front without dismissing the alert or closing the open dialog.
-    let (enter, escape) = ctx.input_mut(|i| {
-        let (mut enter, mut escape) = (false, false);
-        i.events.retain(|e| match e {
-            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat, modifiers, .. } => {
-                if !*repeat && modifiers.is_none() {
-                    enter = true;
-                }
-                false
-            }
-            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat, modifiers, .. } => {
-                if !*repeat && modifiers.is_none() {
-                    escape = true;
-                }
-                false
-            }
-            _ => true,
-        });
-        (enter, escape)
-    });
-    let mut close = enter || escape || crate::framework::take_window_cancel(ctx);
+    let mut close = false;
     egui::Modal::new(egui::Id::unique("message_box")).show(ctx, |ui| {
         ui.set_width(380.0);
         ui.horizontal(|ui| {
@@ -641,7 +620,7 @@ pub fn message_box(app: &mut SheetApp, ctx: &egui::Context) {
         });
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("  OK  ").clicked() {
+            if ui.button("  OK  ").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)) {
                 close = true;
             }
         });
@@ -701,13 +680,11 @@ pub fn validation_alert(app: &mut SheetApp, ctx: &egui::Context) {
                 answer = Some(crate::AlertAnswer::Keep);
             }
         });
-        // Escape arrives from egui or as the window's cancel (`framework::consume_escape`).
-        if answer.is_none() && crate::framework::consume_escape(ui.ctx()) {
-            answer = Some(crate::AlertAnswer::Cancel);
-        }
         if answer.is_none() {
             ui.input(|i| {
-                if i.key_pressed(egui::Key::Enter) {
+                if i.key_pressed(egui::Key::Escape) {
+                    answer = Some(crate::AlertAnswer::Cancel);
+                } else if i.key_pressed(egui::Key::Enter) {
                     answer = Some(if alert.warning { crate::AlertAnswer::Edit } else { crate::AlertAnswer::Keep });
                 }
             });

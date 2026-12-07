@@ -123,12 +123,6 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
     if __k.clicked() {
         act(app, "insert.textBox", json!({}));
     }
-    // Two lines like its neighbours, so the Insert tab stays as wide as before; the translated label is split, the catalog key is one line.
-    let label = app.ui.language.tr("Decorative Text").replacen(' ', "\n", 1);
-    let wa = big_button(ui, Icon::WordArt, &label, "Decorative Text", true);
-    anchor_keytip(app, ui, &wa, &["insert.wordArt"]);
-    // Menu invocation shows the style gallery; the command itself never opens a dialog.
-    egui::Popup::menu(&wa).show(|ui| crate::wordart::gallery(app, ui));
     let __k = big_button(ui, Icon::PageLayout, "Header &\nFooter", "Header & Footer", false);
     control_keytip(app, ui, &__k, "dialog:headerFooter");
     if __k.clicked() {
@@ -206,16 +200,7 @@ const CHART_MENUS: [ChartMenu; 8] = [
         "Insert Line or Area Chart",
         "insert.chart.line",
         &[
-            (
-                "2-D Line",
-                &[
-                    ("Line", "line", ""),
-                    ("Stacked Line", "line", "stacked"),
-                    ("100% Stacked Line", "line", "stacked100"),
-                    ("Line with Markers", "line", "markers"),
-                    ("100% Stacked Line with Markers", "line", "stacked100Markers"),
-                ],
-            ),
+            ("2-D Line", &[("Line", "line", ""), ("Stacked Line", "line", "stacked"), ("Line with Markers", "line", "markers")]),
             ("2-D Area", &[("Area", "area", ""), ("Stacked Area", "area", "stacked"), ("100% Stacked Area", "area", "stacked100")]),
         ],
         ("More Line Charts…", "line"),
@@ -238,10 +223,7 @@ const CHART_MENUS: [ChartMenu; 8] = [
         Icon::Chart,
         "Insert Statistic Chart",
         "insert.chart.statistic",
-        &[
-            ("ChartSection|Histogram", &[("Histogram", "histogram", ""), ("Pareto", "pareto", "")]),
-            ("ChartSection|Box & Whisker", &[("Box & Whisker", "boxWhisker", "")]),
-        ],
+        &[("ChartSection|Histogram", &[("Histogram", "histogram", "")]), ("ChartSection|Box & Whisker", &[("Box & Whisker", "boxWhisker", "")])],
         ("More Statistical Charts…", "histogram"),
     ),
     (

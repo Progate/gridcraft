@@ -1,142 +1,24 @@
 use super::{
-    Anchor, CellPicture, CellRef, Color, EngineError, Image, Json, MAX_OBJECT_OFFSET, ObjKind, ObjRef, PROTECTED, RangeRef, Result, Session, Shape,
-    ShapeKind, Sheet, Sparkline, SparklineKind, anchor_mode_name, anchor_mode_param, bad, bool_param, cell_param, edit, f64_param, json,
-    locked_cell_error, ok, size_cap, str_param, target_ranges, target_sheet, u32_param,
+    Anchor, CellPicture, CellRef, Color, EngineError, Image, Json, PROTECTED, Result, Session, Shape, ShapeKind, Sparkline, SparklineKind,
+    anchor_mode_name, anchor_mode_param, bad, bool_param, cell_param, edit, f64_param, json, locked_cell_error, ok, str_param, u32_param,
 };
 
-#[cfg(test)]
-pub(super) fn compiled() -> bool {
-    true
-}
-
 pub(super) fn insert_sparkline(s: &mut Session, p: &Json) -> Result<Json> {
-    let src = str_param(p, "range").ok_or_else(|| bad("insert.sparkline", "missing `range`"))?.trim().to_string();
-    let loc_text = str_param(p, "location").ok_or_else(|| bad("insert.sparkline", "missing `location`"))?;
-    let sheet = s.doc()?.wb.active_sheet();
-    let (loc_sheet, loc_body) = gridcraft_core::split_sheet(loc_text.trim());
-    if let Some(n) = loc_sheet
-        && s.doc()?.wb.sheet_index(&n) != Some(sheet)
-    {
-        return Err(bad("insert.sparkline", "the location range must be on the active sheet"));
-    }
-    let loc = RangeRef::parse(loc_body).ok_or_else(|| bad("insert.sparkline", format!("invalid location range `{loc_text}`")))?;
+    let src = str_param(p, "range").ok_or_else(|| bad("insert.sparkline", "missing `range`"))?.to_string();
+    let loc = cell_param(s, p, "location")?.ok_or_else(|| bad("insert.sparkline", "missing `location`"))?;
     let kind = match str_param(p, "type") {
         Some("column") => SparklineKind::Column,
         Some("winLoss") => SparklineKind::WinLoss,
         _ => SparklineKind::Line,
     };
     let markers = bool_param(p, "markers").unwrap_or(false);
-    let sources = sparkline_sources(&src, loc)?;
+    let sheet = s.doc()?.wb.active_sheet();
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        // As Excel's Create Sparklines over a location range: one sparkline per cell, all in one group.
-        let group = if sources.len() > 1 { sh.sparklines.iter().map(|x| x.group).max().unwrap_or(0).saturating_add(1) } else { 0 };
-        sh.sparklines.retain(|x| !loc.contains(x.cell));
-        for (cell, source) in &sources {
-            sh.sparklines.push(Sparkline {
-                cell: *cell,
-                source: source.clone(),
-                kind,
-                color: Color::Theme(4, 0),
-                markers,
-                high: false,
-                low: false,
-                group,
-            });
-        }
-        Ok(json!({"count": sources.len()}))
+        sh.sparklines.retain(|x| x.cell != loc);
+        sh.sparklines.push(Sparkline { cell: loc, source: src.clone(), kind, color: Color::Theme(4, 0), markers });
+        Ok(Json::Null)
     })
-}
-
-/// The Sparkline tab: the type and the points shown of the sparkline groups in the range (a
-/// sparkline's whole group changes, as in Excel).
-pub(super) fn sparkline_set(s: &mut Session, p: &Json) -> Result<Json> {
-    let sheet = target_sheet(s, p)?;
-    let ranges = target_ranges(s, p)?;
-    let kind = match str_param(p, "type") {
-        None => None,
-        Some("line") => Some(SparklineKind::Line),
-        Some("column") => Some(SparklineKind::Column),
-        Some("winLoss") => Some(SparklineKind::WinLoss),
-        Some(other) => return Err(bad("sparkline.set", format!("`type` must be line, column or winLoss, not `{other}`"))),
-    };
-    let flag = |k: &str| match p.get(k) {
-        None => Ok(None),
-        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad("sparkline.set", format!("`{k}` must be a boolean"))),
-    };
-    let (markers, high, low) = (flag("markers")?, flag("high")?, flag("low")?);
-    edit(s, |cx| {
-        let sh = cx.sheet_mut(sheet)?;
-        let picked: Vec<(CellRef, u32)> =
-            sh.sparklines.iter().filter(|sp| ranges.iter().any(|r| r.contains(sp.cell))).map(|sp| (sp.cell, sp.group)).collect();
-        if picked.is_empty() {
-            return Err(bad("sparkline.set", "no sparkline in the range"));
-        }
-        let mut changed = 0;
-        for sp in &mut sh.sparklines {
-            if !picked.iter().any(|(cell, group)| *cell == sp.cell || (*group != 0 && *group == sp.group)) {
-                continue;
-            }
-            if let Some(k) = kind {
-                sp.kind = k;
-            }
-            if let Some(v) = markers {
-                sp.markers = v;
-            }
-            if let Some(v) = high {
-                sp.high = v;
-            }
-            if let Some(v) = low {
-                sp.low = v;
-            }
-            changed += 1;
-        }
-        Ok(json!({"count": changed}))
-    })
-}
-
-/// Most sparklines one Create Sparklines makes.
-const MAX_SPARKLINES: u32 = 100_000;
-
-/// The (cell, data) of each sparkline Create Sparklines makes for data range `src` and
-/// location range `loc`: one cell takes the whole range; a row or column of `n` cells takes the
-/// data range's `n` rows (or, failing that, its `n` columns) in turn, as in Excel.
-fn sparkline_sources(src: &str, loc: RangeRef) -> Result<Vec<(CellRef, String)>> {
-    let one = loc.width() == 1 && loc.height() == 1;
-    if one {
-        return Ok(vec![(loc.start, src.to_string())]);
-    }
-    if loc.width() != 1 && loc.height() != 1 {
-        return Err(bad("insert.sparkline", "the location range must be a single row or column"));
-    }
-    let n = loc.width().max(loc.height());
-    if n > MAX_SPARKLINES {
-        return Err(bad("insert.sparkline", "the location range is too large"));
-    }
-    let (data_sheet, body) = gridcraft_core::split_sheet(src);
-    let data = RangeRef::parse(body).ok_or_else(|| bad("insert.sparkline", format!("invalid data range `{src}`")))?;
-    let by_rows = if data.height() == n {
-        true
-    } else if data.width() == n {
-        false
-    } else {
-        return Err(bad("insert.sparkline", "the data range must have one row or column for each cell of the location range"));
-    };
-    let prefix = data_sheet.map(|n| format!("{}!", gridcraft_core::quote_sheet(&n))).unwrap_or_default();
-    let cells = (0..n)
-        .map(|k| if loc.width() == 1 { CellRef::new(loc.start.row + k, loc.start.col) } else { CellRef::new(loc.start.row, loc.start.col + k) });
-    Ok(cells
-        .enumerate()
-        .map(|(k, cell)| {
-            let k = k as u32;
-            let part = if by_rows {
-                RangeRef::new(CellRef::new(data.start.row + k, data.start.col), CellRef::new(data.start.row + k, data.end.col))
-            } else {
-                RangeRef::new(CellRef::new(data.start.row, data.start.col + k), CellRef::new(data.end.row, data.start.col + k))
-            };
-            (cell, format!("{prefix}{}", part.a1()))
-        })
-        .collect())
 }
 
 pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
@@ -181,10 +63,6 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
         .unwrap_or_else(|| if data.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png".into() } else { "image/jpeg".into() });
     let (w, h) = crate::io::image_size(&data).unwrap_or((320, 240));
     let d = s.doc()?;
-    // Sheet protection locks drawing objects, as for a text box's text.
-    if d.wb.active().is_some_and(|sh| sh.is_protected()) {
-        return Err(EngineError::Other(PROTECTED.into()));
-    }
     let id = d.wb.next_object_id();
     let at = cell_param(s, p, "at")?.unwrap_or(d.selection.active);
     let scale = (640.0 / w.max(1) as f32).min(1.0);
@@ -202,8 +80,6 @@ pub(super) fn insert_picture(s: &mut Session, p: &Json) -> Result<Json> {
         data: data.into(),
         mime,
         alt: str_param(p, "alt").unwrap_or("").into(),
-        alt_title: String::new(),
-        decorative: false,
     };
     let sheet = d.wb.active_sheet();
     edit(s, |cx| {
@@ -277,7 +153,6 @@ pub(super) fn insert_shape(s: &mut Session, p: &Json) -> Result<Json> {
         line,
         text: str_param(p, "text").unwrap_or("").into(),
         format: Default::default(),
-        rotation: 0.0,
         math: Default::default(),
     };
     let sheet = d.wb.active_sheet();
@@ -301,14 +176,8 @@ pub(super) fn shape_set_text(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = d.wb.active_sheet();
     let sh = d.wb.active().ok_or_else(|| bad("shape.setText", "no such text box"))?;
     let shape = sh.shapes.iter().find(|shape| shape.id == id).ok_or_else(|| bad("shape.setText", "no such text box"))?;
-    if !matches!(shape.kind, ShapeKind::TextBox | ShapeKind::WordArt) {
+    if shape.kind != ShapeKind::TextBox {
         return Err(bad("shape.setText", "the shape is not a text box"));
-    }
-    if shape.kind == ShapeKind::WordArt && text.is_empty() {
-        return Err(bad("shape.setText", "WordArt text must not be empty"));
-    }
-    if shape.kind == ShapeKind::WordArt && text.chars().nth(crate::cmd::wordart::MAX_CHARS).is_some() {
-        return Err(bad("shape.setText", format!("`text` is longer than {} characters", crate::cmd::wordart::MAX_CHARS)));
     }
     // Sheet protection locks drawing objects (there is no "edit objects" allowance yet).
     if sh.is_protected() {
@@ -324,65 +193,51 @@ pub(super) fn shape_set_text(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
-/// The floating object a `{kind, id}` command names on the active sheet. Unknown kinds and
-/// objects are errors, so a stale id never succeeds silently.
-fn object_param(s: &Session, p: &Json, cmd: &str) -> Result<(usize, ObjRef)> {
-    let id = u32_param(p, "id").ok_or_else(|| bad(cmd, "missing `id`"))?;
-    let kind =
-        str_param(p, "kind").and_then(ObjKind::parse).ok_or_else(|| bad(cmd, "kind must be chart, image, shape, slicer, equation or control"))?;
-    let d = s.doc()?;
-    let sheet = d.wb.active_sheet();
-    let o = ObjRef::new(kind, id);
-    if !d.wb.sheet(sheet).is_some_and(|sh| sh.has_object(o)) {
-        return Err(bad(cmd, "no such object"));
-    }
-    // A locked form control on a protected sheet stays as it is.
-    crate::cmd::controls::check_objects_unlocked(s, sheet, kind, &[id])?;
-    Ok((sheet, o))
-}
-
 pub(super) fn delete_object(s: &mut Session, p: &Json) -> Result<Json> {
-    let (sheet, o) = object_param(s, p, "object.delete")?;
+    let id = u32_param(p, "id").ok_or_else(|| bad("object.delete", "missing `id`"))?;
+    let kind = str_param(p, "kind").unwrap_or("").to_string();
+    let sheet = s.doc()?.wb.active_sheet();
     edit(s, |cx| {
-        cx.sheet_mut(sheet)?.remove_object(o);
-        Ok(json!({"deleted": o}))
+        let sh = cx.sheet_mut(sheet)?;
+        match kind.as_str() {
+            "chart" => sh.charts.retain(|c| c.id != id),
+            "image" => sh.images.retain(|c| c.id != id),
+            "slicer" => sh.slicers.retain(|c| c.id != id),
+            _ => sh.shapes.retain(|c| c.id != id),
+        }
+        Ok(Json::Null)
     })
 }
 
 pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
-    let (sheet, o) = object_param(s, p, "object.move")?;
+    let id = u32_param(p, "id").ok_or_else(|| bad("object.move", "missing `id`"))?;
+    let kind = str_param(p, "kind").unwrap_or("").to_string();
+    let sheet = s.doc()?.wb.active_sheet();
     let at = cell_param(s, p, "at")?;
-    let rotation = f64_param(p, "rotation").filter(|v| v.is_finite());
-    if rotation.is_some() {
-        let ink = s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.shapes.iter().any(|x| x.id == o.id && x.kind == ShapeKind::Ink));
-        if o.kind != ObjKind::Shape || ink {
-            return Err(bad("object.move", "only shapes other than ink rotate"));
-        }
-        if s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.is_protected()) {
-            return Err(EngineError::Other(PROTECTED.into()));
-        }
-    }
     edit(s, |cx| {
-        let Some(a) = cx.sheet_mut(sheet)?.object_anchor_mut(o) else { return Err(bad("object.move", "no such object")) };
+        let sh = cx.sheet_mut(sheet)?;
+        let anchor = match kind.as_str() {
+            "chart" => sh.charts.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            "image" => sh.images.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            "slicer" => sh.slicers.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            "shape" => sh.shapes.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            _ => None,
+        };
+        let Some(a) = anchor else { return Err(bad("object.move", "no such object")) };
         if let Some(at) = at {
             a.cell = at;
         }
         if let Some(v) = f64_param(p, "dx") {
-            a.dx = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+            a.dx = v as f32;
         }
         if let Some(v) = f64_param(p, "dy") {
-            a.dy = v.clamp(-MAX_OBJECT_OFFSET, MAX_OBJECT_OFFSET) as f32;
+            a.dy = v as f32;
         }
         if let Some(v) = f64_param(p, "width") {
-            a.width = v.clamp(1.0, size_cap(a.width)) as f32;
+            a.width = v.clamp(1.0, 10000.0) as f32;
         }
         if let Some(v) = f64_param(p, "height") {
-            a.height = v.clamp(0.0, size_cap(a.height)) as f32;
-        }
-        if let Some(r) = rotation
-            && let Some(shape) = cx.sheet_mut(sheet)?.shapes.iter_mut().find(|x| x.id == o.id)
-        {
-            shape.rotation = r.rem_euclid(360.0) as f32;
+            a.height = v.clamp(0.0, 10000.0) as f32;
         }
         Ok(Json::Null)
     })
@@ -392,79 +247,22 @@ pub(super) fn move_object(s: &mut Session, p: &Json) -> Result<Json> {
 /// cells" / "Don't move or size with cells"), so it follows — or ignores — its rows and columns
 /// when the sheet is sorted or edited structurally.
 pub(super) fn set_anchor_mode(s: &mut Session, p: &Json) -> Result<Json> {
-    let (sheet, o) = object_param(s, p, "object.setAnchorMode")?;
+    let id = u32_param(p, "id").ok_or_else(|| bad("object.setAnchorMode", "missing `id`"))?;
+    let kind = str_param(p, "kind").unwrap_or("").to_string();
+    if !matches!(kind.as_str(), "chart" | "image" | "shape") {
+        return Err(bad("object.setAnchorMode", "kind must be chart, image or shape"));
+    }
     let mode = anchor_mode_param(p).ok_or_else(|| bad("object.setAnchorMode", "mode must be moveAndSize, moveOnly or absolute"))?;
-    edit(s, |cx| {
-        let Some(a) = cx.sheet_mut(sheet)?.object_anchor_mut(o) else { return Err(bad("object.setAnchorMode", "no such object")) };
-        a.mode = mode;
-        Ok(json!({"mode": anchor_mode_name(mode)}))
-    })
-}
-
-/// Alt Text of a chart or picture (Excel's Alt Text pane): title, description and Mark as
-/// decorative, saved on the object's `xdr:cNvPr`.
-pub(super) fn alt_text(s: &mut Session, p: &Json) -> Result<Json> {
-    const CMD: &str = "object.altText";
-    let (sheet, o) = object_param(s, p, CMD)?;
-    if !matches!(o.kind, ObjKind::Chart | ObjKind::Image) {
-        return Err(bad(CMD, "alt text is for charts and pictures"));
-    }
-    let text = |key: &str| -> Result<Option<String>> {
-        match p.get(key) {
-            None => Ok(None),
-            Some(Json::Null) => Ok(Some(String::new())),
-            Some(Json::String(t)) if t.chars().count() <= gridcraft_model::AltText::MAX_LEN => Ok(Some(t.clone())),
-            Some(Json::String(_)) => Err(bad(CMD, format!("`{key}` is longer than {} characters", gridcraft_model::AltText::MAX_LEN))),
-            Some(_) => Err(bad(CMD, format!("`{key}` must be text"))),
-        }
-    };
-    let (title, description) = (text("title")?, text("description")?);
-    if p.get("decorative").is_some_and(|v| !v.is_boolean()) {
-        return Err(bad(CMD, "`decorative` must be a boolean"));
-    }
-    let decorative = bool_param(p, "decorative");
-    let read = |sh: &Sheet| -> Option<gridcraft_model::AltText> {
-        match o.kind {
-            ObjKind::Chart => sh.charts.iter().find(|c| c.id == o.id).map(|c| c.alt_text.clone()),
-            _ => sh.images.iter().find(|i| i.id == o.id).map(|i| gridcraft_model::AltText {
-                title: i.alt_title.clone(),
-                description: i.alt.clone(),
-                decorative: i.decorative,
-            }),
-        }
-    };
-    let out = |a: &gridcraft_model::AltText| json!({"title": a.title, "description": a.description, "decorative": a.decorative});
-    if title.is_none() && description.is_none() && decorative.is_none() {
-        let d = s.doc()?;
-        let a = d.wb.sheet(sheet).and_then(read).ok_or_else(|| bad(CMD, "no such object"))?;
-        return Ok(out(&a));
-    }
+    let sheet = s.doc()?.wb.active_sheet();
     edit(s, |cx| {
         let sh = cx.sheet_mut(sheet)?;
-        let mut a = read(sh).ok_or_else(|| bad(CMD, "no such object"))?;
-        if let Some(t) = &title {
-            a.title = t.clone();
-        }
-        if let Some(t) = &description {
-            a.description = t.clone();
-        }
-        if let Some(v) = decorative {
-            a.decorative = v;
-        }
-        match o.kind {
-            ObjKind::Chart => {
-                if let Some(c) = sh.charts.iter_mut().find(|c| c.id == o.id) {
-                    c.alt_text = a.clone();
-                }
-            }
-            _ => {
-                if let Some(i) = sh.images.iter_mut().find(|i| i.id == o.id) {
-                    i.alt_title = a.title.clone();
-                    i.alt = a.description.clone();
-                    i.decorative = a.decorative;
-                }
-            }
-        }
-        Ok(out(&a))
+        let anchor = match kind.as_str() {
+            "chart" => sh.charts.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            "image" => sh.images.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+            _ => sh.shapes.iter_mut().find(|c| c.id == id).map(|c| &mut c.anchor),
+        };
+        let Some(a) = anchor else { return Err(bad("object.setAnchorMode", "no such object")) };
+        a.mode = mode;
+        Ok(json!({"mode": anchor_mode_name(mode)}))
     })
 }

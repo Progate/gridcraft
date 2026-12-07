@@ -62,9 +62,8 @@ pub(super) fn delimiter_param(cmd: &str, p: &Json) -> Result<u8> {
         _ => {
             let mut chars = d.chars();
             match (chars.next(), chars.next()) {
-                // The reader reads the byte back as a character, so U+0001–U+00FF all work (`§`).
-                (Some(c), None) if !matches!(c, '\0' | '"' | '\n' | '\r') && u32::from(c) <= 0xFF => c as u8,
-                _ => return Err(bad(cmd, "the delimiter must be one character up to U+00FF (or comma|tab|semicolon|space)")),
+                (Some(c), None) if c.is_ascii() && c != '"' && c != '\n' && c != '\r' => c as u8,
+                _ => return Err(bad(cmd, "the delimiter must be one ASCII character (or comma|tab|semicolon|space)")),
             }
         }
     };

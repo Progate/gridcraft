@@ -3,23 +3,15 @@ name = "gridcraft-pdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "GridCraft PDF 1.7 writer with shaped Arabic text, embedded font subsets for CJK, vector drawing and RGBA images"
+description = "GridCraft's tiny PDF 1.7 writer (standard 14 fonts, embedded font subsets, vector drawing, RGBA images)"
 readme = "README.md"
 
 [lints]
 workspace = true
 
 [dependencies]
-craft-pdf.workspace = true
-craft-stream-codecs.workspace = true
-harfrust = "=0.12.0"
 skrifa = { workspace = true }
 subsetter = { workspace = true }
-unicode-bidi = "=0.3.18"
-
-[build-dependencies]
-sha2 = { workspace = true }
-skrifa = { workspace = true }
 
 [dev-dependencies]
 # Real font bytes for the embedding tests (Ubuntu Light, compiled into epaint).

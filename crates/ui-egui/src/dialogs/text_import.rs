@@ -139,7 +139,7 @@ fn combo(ui: &mut egui::Ui, d: &mut Dialog, key: &str, label: &str, options: &[(
         let l = ui.label(egui::RichText::new(lang.tr(label)).strong());
         let cur = d.values.get(key).and_then(Json::as_str).unwrap_or_default().to_string();
         let shown = options.iter().find(|(v, _)| *v == cur).map_or(cur.as_str(), |(_, t)| lang.tr(t)).to_string();
-        egui::ComboBox::from_id_salt(("textImport", key.to_string()))
+        craft_ui::ComboBox::from_id_salt(("textImport", key.to_string()))
             .selected_text(shown)
             .width(width)
             .show_ui(ui, |ui| {
@@ -185,9 +185,8 @@ fn change_type_question(ui: &egui::Ui, d: &mut Dialog) {
                 answer = Some(false);
             }
         });
-        // Escape answers the question, not the editor behind it: taken from egui or as the
-        // window's cancel (`framework::consume_escape`), so the editor never sees it.
-        if crate::framework::consume_escape(ui.ctx()) {
+        // Escape answers the question, not the editor behind it.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             answer = Some(false);
         }
     });

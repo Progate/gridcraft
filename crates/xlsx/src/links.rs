@@ -227,8 +227,8 @@ fn cached_value(c: &xml::El) -> Option<Value> {
 }
 
 /// The workbook's links to other workbooks, when every one is a workbook link (`externalBook`).
-/// `None` when it has none, or one is another kind (DDE, OLE), names a defined name of the other
-/// workbook or can't be read: those links are then kept as they were, unmodelled.
+/// `None` when it has none, or one is another kind (DDE, OLE) or can't be read: those links are
+/// then kept as they were, unmodelled.
 pub(crate) fn read(cx: &mut Ctx<'_>, wb_part: &str, wb_xml: &xml::El) -> Option<Vec<ExternalLink>> {
     let ids: Vec<String> = wb_xml.child("externalReferences")?.kids("externalReference").filter_map(|x| x.attr("id").map(str::to_string)).collect();
     if ids.is_empty() || ids.len() > MAX_LINKS {
@@ -242,11 +242,6 @@ pub(crate) fn read(cx: &mut Ctx<'_>, wb_part: &str, wb_xml: &xml::El) -> Option<
         let bytes = cx.pkg.read_limited(&part, MAX_LINK_PART).ok()??;
         let root = xml::parse(&bytes).ok()?;
         let book = root.child("externalBook")?;
-        // Names defined in the other workbook (`[1]!Rate`) aren't modelled: such links are kept
-        // as they were, with the formulas that use them.
-        if book.child("definedNames").is_some_and(|d| d.kids("definedName").next().is_some()) {
-            return None;
-        }
         let path_id = book.attr("id")?;
         let target = cx.pkg.rels(&part).ok()?.into_iter().find(|r| r.id == path_id && r.external)?.target;
         let mut link = ExternalLink { target: percent_decode(&target), sheets: vec![] };

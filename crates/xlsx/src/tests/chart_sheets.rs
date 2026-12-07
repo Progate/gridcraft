@@ -88,7 +88,7 @@ fn a_chart_sheet_is_written_as_excel_writes_one_and_read_back() {
     assert!(part(&bytes, "xl/chartsheets/_rels/sheet1.xml.rels").contains(r#"Target="../drawings/drawing1.xml""#));
     let drawing = part(&bytes, "xl/drawings/drawing1.xml");
     assert!(drawing.contains(r#"<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="8667750" cy="6296025"/><xdr:graphicFrame"#), "{drawing}");
-    assert!(drawing.contains("r:id=\"rId1\"/></a:graphicData>") && drawing.ends_with("</xdr:absoluteAnchor></xdr:wsDr>"), "{drawing}");
+    assert!(drawing.contains("<c:chart r:id=\"rId1\"/>") && drawing.ends_with("</xdr:absoluteAnchor></xdr:wsDr>"), "{drawing}");
     let app = part(&bytes, "docProps/app.xml");
     assert!(
         app.contains("<HeadingPairs><vt:vector size=\"4\" baseType=\"variant\"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant><vt:variant><vt:lpstr>Charts</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size=\"2\" baseType=\"lpstr\"><vt:lpstr>Data</vt:lpstr><vt:lpstr>グラフ1</vt:lpstr></vt:vector></TitlesOfParts>"),

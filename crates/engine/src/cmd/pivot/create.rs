@@ -2,8 +2,8 @@ use super::fields::{AreaPlacement, add_to_area, in_axes};
 use super::layout::set_date_levels;
 use super::params::{func_name, func_param, group_name, group_param, layout_name, show_as_name, sort_name};
 use super::{
-    Arc, Cell, CellRef, Ctx, EngineError, Json, NumFmt, PivotDateGroup, PivotField, PivotTable, RangeRef, Result, Session, Sheet, StyleId, Workbook,
-    bad, bool_param, cell_param, current_region, edit, find_pivot, json, other, pv, str_param, with,
+    Arc, Cell, CellRef, Ctx, EngineError, Json, NumFmt, PivotDateGroup, PivotTable, RangeRef, Result, Session, Sheet, StyleId, Workbook, bad,
+    bool_param, cell_param, current_region, edit, find_pivot, json, other, pv, str_param, with,
 };
 
 // ---------------------------------------------------------------- insert
@@ -313,7 +313,6 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
                         totals_label: None,
                         formula: None,
                         unique_name: None,
-                        query_field_id: None,
                         xml: None,
                     }
                 })
@@ -335,7 +334,6 @@ pub(super) fn show_details(s: &mut Session, p: &Json) -> Result<Json> {
                 filter: vec![],
                 table_type: None,
                 connection_id: None,
-                query_table: None,
             });
         }
         let sh = cx.sheet_mut(si)?;
@@ -400,17 +398,8 @@ pub(super) fn summarize_table(s: &mut Session, p: &Json) -> Result<Json> {
 
 // ---------------------------------------------------------------- queries
 
-fn axis_json(wb: &Workbook, pt: &PivotTable, f: &PivotField) -> Json {
-    let mut j = json!({
-        "field": f.source_col,
-        "name": pv::field_caption(wb, pt, f),
-        "caption": f.caption,
-        "sort": sort_name(f.sort),
-        "sortBy": f.sort_by,
-        "group": group_name(f.date_group),
-        "numberFormat": f.number_format,
-        "collapsed": f.collapsed_items,
-    });
+fn axis_json(wb: &Workbook, pt: &PivotTable, f: &gridcraft_model::PivotField) -> Json {
+    let mut j = json!({"field": f.source_col, "name": pv::field_caption(wb, pt, f), "sort": sort_name(f.sort), "group": group_name(f.date_group), "collapsed": f.collapsed_items});
     if let (Some(g), Some(m)) = (f.range_group, j.as_object_mut()) {
         m.insert("group".into(), json!("range"));
         m.insert("range".into(), json!({"start": g.start, "end": g.end, "interval": g.interval, "autoStart": g.auto_start, "autoEnd": g.auto_end}));

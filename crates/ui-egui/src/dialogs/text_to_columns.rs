@@ -149,7 +149,7 @@ pub(super) fn text_to_columns(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dia
                 let l = ui.label(lang.tr("Text qualifier:"));
                 let cur = text(d, "textQualifier");
                 let shown = if cur.is_empty() { "{none}".to_string() } else { cur.clone() };
-                egui::ComboBox::from_id_salt("t2c_qualifier")
+                craft_ui::ComboBox::from_id_salt("t2c_qualifier")
                     .selected_text(shown)
                     .width(70.0)
                     .show_ui(ui, |ui| {
@@ -191,7 +191,7 @@ pub(super) fn text_to_columns(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dia
                 if ui.radio(is_date, lang.tr("Date:")).clicked() {
                     choice = Some(order.to_ascii_lowercase());
                 }
-                egui::ComboBox::from_id_salt("t2c_date_order").selected_text(order.clone()).width(70.0).show_ui(ui, |ui| {
+                craft_ui::ComboBox::from_id_salt("t2c_date_order").selected_text(order.clone()).width(70.0).show_ui(ui, |ui| {
                     for o in DATE_ORDERS {
                         if ui.selectable_label(order == o, o).clicked() {
                             d.values.insert("dateOrder".into(), json!(o));

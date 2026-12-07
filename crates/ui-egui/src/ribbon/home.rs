@@ -575,8 +575,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
 
 fn font_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
     let name = st.font.name.clone();
-    // The trailing grow atom left-aligns the existing label inside the button.
-    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(&name).font(theme::ui_font(12.5))).right_text(()));
+    let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(&name).font(theme::ui_font(12.5))));
     control_keytip(app, ui, &resp, "home.fontName");
     let forced = invoke(app, "home.fontName");
     let items: Vec<(&str, String)> = FONTS.iter().map(|f| (*f, f.to_string())).collect();
@@ -892,40 +891,5 @@ mod color_scale_tests {
         for set in sets {
             assert!(crate::dialogs::ICON_SET_NAMES.iter().any(|(k, _)| *k == set), "{set}");
         }
-    }
-}
-
-#[cfg(test)]
-mod cf_menu_tests {
-    use super::*;
-    use egui_kittest::kittest::Queryable;
-
-    #[test]
-    fn new_rule_opens_the_new_formatting_rule_dialog() {
-        let mut session = gridcraft_engine::Session::new();
-        session.new_workbook();
-        let app = SheetApp::new(session, Default::default());
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 800.0)).build_ui_state(|ui, app: &mut SheetApp| cf_menu(app, ui), app);
-        h.run_steps(2);
-        h.get_by_label("New Rule…").click();
-        h.run_steps(2);
-        let d = h.state().dialog.as_ref().expect("New Rule… opens a dialog");
-        assert_eq!(d.name(), "newFormattingRule");
-        assert_eq!(d.values.get("ruleType").and_then(serde_json::Value::as_str), Some("values"));
-    }
-
-    #[test]
-    fn more_rules_follows_the_interface_language() {
-        let mut session = gridcraft_engine::Session::new();
-        session.new_workbook();
-        let mut app = SheetApp::new(session, Default::default());
-        app.run("app.language.set", serde_json::json!({"language": "es"})).unwrap();
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 800.0)).build_ui_state(|ui, app: &mut SheetApp| cf_menu(app, ui), app);
-        h.run_steps(2);
-        h.get_by_label(crate::i18n::Language::Es.tr("Color Scales")).click();
-        h.run_steps(2);
-        let more = crate::i18n::Language::Es.tr("More Rules…");
-        assert_ne!(more, "More Rules…");
-        assert!(h.query_all_by_label(more).next().is_some(), "More Rules… stays English");
     }
 }

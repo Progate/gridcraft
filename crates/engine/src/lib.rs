@@ -8,13 +8,11 @@
 
 pub mod catalog;
 pub mod cf;
-pub mod chart_data;
 mod chart_svg;
 mod clip_html;
 pub mod cmd;
 pub mod display;
 pub mod error_check;
-pub mod file_access;
 pub mod fill;
 pub mod io;
 pub mod links;
@@ -44,7 +42,6 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command, register_te
 pub use gridcraft_calc as calc;
 pub use gridcraft_core as core;
 pub use gridcraft_formula as formula;
-pub use gridcraft_functions as functions;
 pub use gridcraft_math as math;
 pub use gridcraft_model as model;
 pub use gridcraft_numfmt as numfmt;
@@ -211,9 +208,6 @@ pub struct DocState {
     /// The format `path`'s content was recognised as when its extension doesn't name one (an
     /// XLSX called `budget.dat`): Save writes it back in that format.
     pub content_kind: Option<io::FileKind>,
-    /// The file a read-only open came from (`readOnly` on a workbook with a password to modify).
-    /// Save never writes over it, so the reservation holds; Save As to another file still works.
-    pub read_only_source: Option<String>,
     /// Whether the scripts stored in this workbook may run (`automate.runScript`). A workbook
     /// that arrives already carrying scripts (opened from a file) starts untrusted until the
     /// user trusts it in this session (`automate.trustScripts`); one with no scripts starts
@@ -237,9 +231,6 @@ pub struct DocState {
     /// [`Session::execute`] reads their values before the command returns, so a reference filled
     /// down or pasted shows its value at once, as a typed one does.
     pub link_reads: Vec<String>,
-    /// The Distinct Count PivotTable value fields (sheet, pivot, value) an .xlsx save has already
-    /// told the user about (#3336), so only a field not yet disclosed raises the notice again.
-    pub distinct_disclosed: Vec<(usize, usize, usize)>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -321,25 +312,11 @@ fn trim_to_budget(history: &mut Vec<HistoryEntry>, byte_budget: usize) {
     }
 }
 
-/// A writer that only counts the bytes written to it.
-struct ByteCounter(usize);
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 impl DocState {
     /// A document for `wb`, which came from where `trust` says: [`Trust::FromFile`] for anything
     /// read from bytes (a file, a download, a recovery copy), [`Trust::Local`] only for a workbook
     /// made in this session.
     pub fn new(mut wb: Workbook, path: Option<String>, title: String, trust: Trust) -> DocState {
-        let _ = gridcraft_model::PIVOT_INDEXER.set(pivot::index_cells);
         let mut calc = Calc::new();
         calc.recalc_all(&mut wb);
         Self::with_calc(wb, calc, path, title, trust)
@@ -359,11 +336,7 @@ impl DocState {
         cmd::extra::migrate_watch_name(&mut wb);
         let scripts_trusted = !cmd::extra::has_scripts(&wb);
         let wb = Arc::new(wb);
-        let mut sel = Selection::at(wb.active().map(|s| s.view_active).unwrap_or_default());
-        // A merged active cell is selected whole, as a click on it selects it (#1348).
-        if let Some(sh) = wb.active() {
-            sel.expand_merges(sh);
-        }
+        let sel = Selection::at(wb.active().map(|s| s.view_active).unwrap_or_default());
         DocState {
             saved: wb.clone(),
             wb,
@@ -378,14 +351,12 @@ impl DocState {
             sheet_selections: vec![],
             unlocked_ranges: vec![],
             content_kind: None,
-            read_only_source: None,
             scripts_trusted,
             trust,
             touched: None,
             edits: None,
             go_to_recent: vec![],
             link_reads: vec![],
-            distinct_disclosed: vec![],
         }
     }
     pub fn is_dirty(&self) -> bool {
@@ -799,11 +770,7 @@ impl Session {
     /// Journals a command, then trims the oldest entries past either cap. A recording in progress
     /// keeps pointing at the same entry (the steps the trim dropped are lost).
     fn push_journal(&mut self, id: &str, params: Json) {
-        // Counted as it is written, without building the text: a paste's params can be MBs.
-        let size = |e: &(String, Json)| {
-            let mut counter = ByteCounter(0);
-            serde_json::to_writer(&mut counter, e).map_or(0, |()| counter.0)
-        };
+        let size = |e: &(String, Json)| serde_json::to_vec(e).map_or(0, |v| v.len());
         // `journal` is public: if it was changed from outside, measure it again.
         if self.journal_sizes.len() != self.journal.len() {
             self.journal_sizes = self.journal.iter().map(size).collect();

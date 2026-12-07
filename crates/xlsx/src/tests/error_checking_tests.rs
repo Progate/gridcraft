@@ -17,7 +17,7 @@ fn unzip(bytes: &[u8]) -> HashMap<String, String> {
         let mut f = z.by_index(i).unwrap();
         let mut b = Vec::new();
         f.read_to_end(&mut b).unwrap();
-        m.insert(f.name().unwrap().to_string(), String::from_utf8_lossy(&b).into_owned());
+        m.insert(f.name().to_string(), String::from_utf8_lossy(&b).into_owned());
     }
     m
 }

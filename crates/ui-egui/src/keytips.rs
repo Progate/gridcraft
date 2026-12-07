@@ -33,9 +33,6 @@ pub struct KeyTips {
     alt_held: bool,
     // Keep consuming a held mnemonic after its action closes keytips.
     held: Vec<Key>,
-    // Up or Down pressed this frame while a sequence was under way, for a menu that key tips
-    // opened to take (`take_menu_arrow`).
-    menu_arrow: Option<Key>,
 }
 
 impl KeyTips {
@@ -48,13 +45,6 @@ impl KeyTips {
         self.alt_armed = false;
         self.alt_held = false;
         self.held.clear();
-        self.menu_arrow = None;
-    }
-
-    /// Up or Down pressed this frame during a sequence: a menu that key tips opened (Alt, H, V)
-    /// takes it to move keyboard focus onto its items. Unclaimed, it is dropped next frame.
-    pub fn take_menu_arrow(&mut self) -> Option<Key> {
-        self.menu_arrow.take()
     }
 
     fn toggle(&mut self) {
@@ -64,7 +54,6 @@ impl KeyTips {
 
     /// Remove only handled events before any text editors or the grid see them.
     pub fn process(&mut self, ctx: &Context, enabled: bool) -> Vec<Action> {
-        self.menu_arrow = None;
         if !enabled || !ctx.input(|i| i.focused) {
             self.clear();
             return Vec::new();
@@ -131,9 +120,15 @@ impl KeyTips {
                     } else if self.prefix.is_some() && !matches!(key, Key::ShiftLeft | Key::ShiftRight) {
                         handled = true;
                         if *key == Key::Escape {
-                            self.back();
-                        } else if matches!(key, Key::ArrowDown | Key::ArrowUp) {
-                            self.menu_arrow = Some(*key);
+                            // Escape pops one level; at a single-letter level it
+                            // returns to the armed root (empty prefix).
+                            if let Some(prefix) = self.prefix.as_mut() {
+                                if prefix.is_empty() {
+                                    self.prefix = None;
+                                } else {
+                                    prefix.pop();
+                                }
+                            }
                         } else if key.name().len() == 1 {
                             let next = format!("{}{key_name}", self.prefix.as_deref().unwrap_or_default(), key_name = key.name());
                             match keytip_table::lookup(&next) {
@@ -176,23 +171,7 @@ impl KeyTips {
         ctx.input_mut(|i| {
             i.events = events.into_iter().enumerate().filter_map(|(index, event)| (!consumed.contains(&index)).then_some(event)).collect()
         });
-        // With none of GridCraft's widgets focused (the File view), the runtime takes Escape as the
-        // window's cancel.
-        if self.prefix.is_some() && crate::framework::take_window_cancel(ctx) {
-            self.back();
-        }
         actions
-    }
-
-    /// Escape pops one level; at a single-letter level it returns to the armed root (empty prefix).
-    fn back(&mut self) {
-        if let Some(prefix) = self.prefix.as_mut() {
-            if prefix.is_empty() {
-                self.prefix = None;
-            } else {
-                prefix.pop();
-            }
-        }
     }
 
     fn finish(&mut self, action: Action, actions: &mut Vec<Action>) {

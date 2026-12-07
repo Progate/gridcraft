@@ -1,22 +1,17 @@
 //! An in-process engine session that answers the engine-level control-channel methods itself.
 
-use std::sync::Arc;
-
-use gridcraft_engine::{
-    Session, Target,
-    file_access::{self, AutomationRoots},
-};
+use gridcraft_engine::{Session, Target};
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
 
 /// Error for methods that need a window.
-pub(crate) const NO_UI: &str = "no window in this session: open GridCraft with AI agents on (ArtCraft Launcher › Settings › AI agents) and run `gridcraft-cli mcp` without --headless";
+pub(crate) const NO_UI: &str = "no UI in headless mode: start the app with `gridcraft --control 7979` and run the MCP server \
+with `gridcraft-cli mcp --connect 7979`";
 
 /// Headless backend: a [`Session`] with one blank workbook to start with.
 pub struct Headless {
     pub session: Session,
-    roots: Option<Arc<AutomationRoots>>,
 }
 
 impl Default for Headless {
@@ -30,23 +25,17 @@ impl Headless {
     pub fn new() -> Self {
         let mut session = Session::new();
         session.new_workbook();
-        Self { session, roots: None }
+        Self { session }
     }
 
     /// A session wrapping an existing one (e.g. with a file already open).
     pub fn with_session(session: Session) -> Self {
-        Self { session, roots: None }
-    }
-
-    /// Apply read/write roots to every command, including generic and nested dispatch.
-    pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
-        self.roots = roots;
-        self
+        Self { session }
     }
 
     fn execute(&mut self, target: Target, id: &str, params: Value) -> Result<Value, String> {
         // Programmatic calls never open dialogs; anything a command queued for a UI is dropped.
-        file_access::confine(self.roots.as_ref(), || self.session.execute_headless_in(target, id, params)).map_err(|e| e.to_string())
+        self.session.execute_headless_in(target, id, params).map_err(|e| e.to_string())
     }
 
     fn commands(&self, params: &Value) -> Value {
@@ -73,7 +62,6 @@ impl Backend for Headless {
         let params = if params.is_null() { json!({}) } else { params };
         match method {
             "ping" => Ok(json!("pong")),
-            crate::agents::FOLDERS_METHOD => Ok(crate::agents::folders_answer(self.roots.as_deref())),
             "engine.execute" => {
                 let id = params.get("command").and_then(Value::as_str).ok_or("engine.execute: missing `command`")?.to_string();
                 let p = params.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -111,13 +99,6 @@ impl Backend for Headless {
     }
 
     fn describe(&self) -> String {
-        match &self.roots {
-            None => "headless (in-process engine, no window; unrestricted filesystem)".to_string(),
-            Some(roots) => format!(
-                "headless (read root: {}; write root: {})",
-                roots.read_root().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
-                roots.write_root().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into())
-            ),
-        }
+        "headless (in-process engine, no window)".to_string()
     }
 }
