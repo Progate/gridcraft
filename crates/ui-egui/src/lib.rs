@@ -79,7 +79,7 @@ mod clock;
 mod services;
 mod state;
 
-pub use app::AutoSaveBlock;
+pub use app::{AUTOSAVE_BUSY_CELL, AUTOSAVE_BUSY_DIALOG, AUTOSAVE_BUSY_TEXT_BOX, AUTOSAVE_CONFLICT, AutoSaveBlock};
 pub use clock::{monotonic_ms, now_ms};
 pub use services::{Chrome, Inbox, Services};
 pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};

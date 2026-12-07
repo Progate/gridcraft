@@ -11,7 +11,7 @@ use super::{
 
 mod autosave;
 pub(crate) use autosave::AutoSave;
-pub use autosave::AutoSaveBlock;
+pub use autosave::{AUTOSAVE_BUSY_CELL, AUTOSAVE_BUSY_DIALOG, AUTOSAVE_BUSY_TEXT_BOX, AUTOSAVE_CONFLICT, AutoSaveBlock};
 mod clipboard;
 mod commands;
 mod editing;

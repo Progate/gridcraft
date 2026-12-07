@@ -54,6 +54,7 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
             let on = app.autosave_on_for_active();
             let hint = match app.session.active().and_then(|d| app.autosave_block(d.uid)).filter(|_| app.autosave_enabled()) {
                 Some(crate::AutoSaveBlock::Final) => "This workbook is marked as final, so it is not saved automatically.",
+                Some(crate::AutoSaveBlock::Conflict) => crate::AUTOSAVE_CONFLICT,
                 Some(crate::AutoSaveBlock::NotTarget | crate::AutoSaveBlock::NotWorkbook) => {
                     "AutoSave is off for this file. Save it as an Excel workbook (Save As) to save it automatically."
                 }

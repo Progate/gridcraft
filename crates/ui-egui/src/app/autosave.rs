@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Json, SheetApp, i18n, json};
+use super::{Json, SheetApp, json};
 
 /// 最後の変更からこれだけたってから書く（ミリ秒）。入力のたびに書くと、数 MB の写真の入ったブックで
 /// 打つたびに画面が止まる
@@ -46,7 +46,33 @@ struct Track {
     changed_at: f64,
     /// ファイルに書いてある表示の状態
     written_view: ViewKey,
+    /// このプロセスが最後に読んだ・書いたときのファイルの印。書く前に今のファイルと比べる
+    stamp: Option<FileStamp>,
+    /// ほかのプロセスがファイルを書き換えていたので、自動保存を止めている。Ctrl+S で上書きすると戻る
+    conflict: bool,
 }
+
+/// ファイルの印：更新時刻と大きさ。中身を読まずに、ほかのプロセスが書き換えたかを見る
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    /// `path` の今の印。ファイルが無い・読めないときは `None`
+    fn of(path: &str) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp { modified: meta.modified().ok(), len: meta.len() })
+    }
+}
+
+/// ほかの窓（プロセス）がファイルを書き換えたので自動保存を止めたときの、状態欄と `flush_autosave` の文
+pub const AUTOSAVE_CONFLICT: &str = "This file was changed in another window, so AutoSave stopped. Save (Ctrl+S) to overwrite it.";
+/// 保存してはいけない最中に `flush_autosave` が返す文
+pub const AUTOSAVE_BUSY_CELL: &str = "Finish editing the cell (press Enter), then try again.";
+pub const AUTOSAVE_BUSY_TEXT_BOX: &str = "Click outside the text box to finish editing it, then try again.";
+pub const AUTOSAVE_BUSY_DIALOG: &str = "Close the dialog, then try again.";
 
 /// 自動保存の状態。設定（オン・オフ）は [`crate::UiState::autosave`] に、ここは実行中だけの状態を持つ
 #[derive(Debug, Default)]
@@ -71,6 +97,9 @@ pub enum AutoSaveBlock {
     NotWorkbook,
     /// 最終版のまま（Excel では読み取り専用）
     Final,
+    /// ほかの窓（プロセス）がファイルを書き換えた。上書きすると相手の変更が消えるので、Ctrl+S で
+    /// 学習者が上書きするまで書かない（M365 の「別の場所で変更された」に当たる）
+    Conflict,
 }
 
 impl SheetApp {
@@ -109,6 +138,9 @@ impl SheetApp {
         if d.is_final_as_saved() {
             return Some(AutoSaveBlock::Final);
         }
+        if self.autosave.tracks.get(&uid).is_some_and(|t| t.conflict) {
+            return Some(AutoSaveBlock::Conflict);
+        }
         None
     }
 
@@ -122,38 +154,16 @@ impl SheetApp {
     /// ダイアログ（パスワード、区切り位置、名前を付けて保存など）は OK を押すまで中身がブックに
     /// 入っていない。セルの編集中も、打った文字はまだセルに入っていない。
     fn autosave_busy(&self) -> Option<String> {
-        let ja = self.ui.language == i18n::Language::Ja;
-        if self.editor.is_some() {
-            return Some(
-                if ja {
-                    "セルの入力を確定してから（Enter キーを押してから）、もう一度［できた！］を押してください"
-                } else {
-                    "Finish editing the cell (press Enter), then try again."
-                }
-                .into(),
-            );
-        }
-        if self.text_box_editor.is_some() {
-            return Some(
-                if ja {
-                    "テキスト ボックスの外をクリックして入力を確定してから、もう一度［できた！］を押してください"
-                } else {
-                    "Click outside the text box to finish editing it, then try again."
-                }
-                .into(),
-            );
-        }
-        if self.dialog.is_some() || self.validation_alert.is_some() {
-            return Some(
-                if ja {
-                    "ダイアログを閉じてから、もう一度［できた！］を押してください"
-                } else {
-                    "Close the dialog, then try again."
-                }
-                .into(),
-            );
-        }
-        None
+        let reason = if self.editor.is_some() {
+            AUTOSAVE_BUSY_CELL
+        } else if self.text_box_editor.is_some() {
+            AUTOSAVE_BUSY_TEXT_BOX
+        } else if self.dialog.is_some() || self.validation_alert.is_some() {
+            AUTOSAVE_BUSY_DIALOG
+        } else {
+            return None;
+        };
+        Some(self.ui.language.tr(reason).to_string())
     }
 
     /// 自動保存の対象で、ファイルに書いていない変更があるブック
@@ -188,9 +198,10 @@ impl SheetApp {
                     t.seen = seen;
                     t.changed_at = now;
                 }
-                // 初めて見たブックは、ファイルと同じ表示で開いたものとする
+                // 初めて見たブックは、ファイルと同じ表示で開いたものとし、今のファイルの印を覚える
                 None => {
-                    self.autosave.tracks.insert(d.uid, Track { seen, changed_at: now, written_view: view });
+                    let stamp = d.path.as_deref().and_then(FileStamp::of);
+                    self.autosave.tracks.insert(d.uid, Track { seen, changed_at: now, written_view: view, stamp, conflict: false });
                 }
             }
         }
@@ -203,6 +214,16 @@ impl SheetApp {
             self.store_view_state();
         }
         self.autosave.last_save = Some(now);
+        // 同じファイルを別の窓（別のプロセス）でも開いていると、どちらも自分の変更だけを書くので、後から書いた
+        // ほうが相手の変更を消す。読んだ・書いたときの印から変わっていたら上書きせず、自動保存を止める
+        let path = self.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
+        if let Some(t) = self.autosave.tracks.get_mut(&uid)
+            && let Some(known) = t.stamp
+            && path.as_deref().and_then(FileStamp::of) != Some(known)
+        {
+            t.conflict = true;
+            return Err(self.ui.language.tr(AUTOSAVE_CONFLICT).to_string());
+        }
         let r = self.session.save_document(uid).map(|_| ()).map_err(|e| crate::clean_error(&e.to_string()));
         if r.is_ok() {
             self.autosave_note_written(uid);
@@ -214,8 +235,12 @@ impl SheetApp {
     fn autosave_note_written(&mut self, uid: u64) {
         let Some(d) = self.session.documents().iter().find(|d| d.uid == uid) else { return };
         let view = ViewKey::of(d);
+        // 自分の書き込みで変わった印は、ほかのプロセスの変更に数えない
+        let stamp = d.path.as_deref().and_then(FileStamp::of);
         if let Some(t) = self.autosave.tracks.get_mut(&uid) {
             t.written_view = view;
+            t.stamp = stamp;
+            t.conflict = false;
         }
     }
 
@@ -284,6 +309,15 @@ impl SheetApp {
         if any_target && let Some(reason) = self.autosave_busy() {
             return Err(reason);
         }
+        // ほかの窓の変更で自動保存を止めたブックに、書いていない変更が残っている：書かずに Ok を返すと、
+        // 判定は学習者の変更の無いファイルを読む
+        let stopped = self.session.documents().iter().any(|d| {
+            self.autosave_block(d.uid) == Some(AutoSaveBlock::Conflict)
+                && (d.is_dirty() || self.autosave.tracks.get(&d.uid).is_some_and(|t| t.written_view != ViewKey::of(d)))
+        });
+        if stopped {
+            return Err(self.ui.language.tr(AUTOSAVE_CONFLICT).to_string());
+        }
         for uid in self.autosave_pending() {
             self.autosave_write(uid, now)?;
         }
@@ -327,7 +361,10 @@ impl SheetApp {
         if named && d.path != old_path {
             self.autosave.targets.insert(uid);
         }
-        if !d.is_dirty() {
+        // Ctrl+S・名前を付けて保存でブック自身のファイルを書いたら、学習者が上書きを選んだので、印を取り直して
+        // 自動保存を続ける（ほかの窓の変更で止めていても戻る）
+        let target = params.get("path").and_then(Json::as_str).filter(|p| !p.is_empty()).map(str::to_string).or(old_path);
+        if !d.is_dirty() && target.is_some() && target == d.path {
             self.autosave_note_written(uid);
         }
     }
@@ -679,6 +716,65 @@ mod tests {
         // Ctrl+S はオフでも効く
         app.run("file.save", json!({})).unwrap();
         assert_eq!(a1(&book), Value::Number(3.0));
+    }
+
+    /// 同じファイルを 2 つの窓（別のプロセス）で開いたとき：あとから書く側は、相手の変更を消さずに自動保存を止める
+    #[test]
+    fn a_file_changed_by_another_window_is_not_overwritten() {
+        let dir = folder("conflict");
+        let book = dir.join("課題.xlsx");
+        write_book(&book, |_| {});
+        let mut first = started(&[&book]);
+        let mut second = started(&[&book]);
+        first.ui.language = crate::i18n::Language::Ja;
+        second.ui.language = crate::i18n::Language::Ja;
+
+        set(&mut first, "A1", "2");
+        first.flush_autosave().unwrap();
+        set(&mut second, "B1", "5");
+        let err = second.flush_autosave().unwrap_err();
+        assert!(err.contains("別の窓で変更"), "{err}");
+        assert_eq!(a1(&book), Value::Number(2.0), "先に書いた窓の変更が残る");
+        assert_eq!(second.autosave_block(uid(&second)), Some(AutoSaveBlock::Conflict));
+        assert!(!second.autosave_on_for_active(), "タイトル バーのスイッチもオフに見える");
+        idle(&mut second, 100_000.0);
+        assert_eq!(a1(&book), Value::Number(2.0), "止めている間は書かない");
+        assert!(second.flush_autosave().is_err(), "書いていない変更が残るうちは Ok を返さない");
+
+        // 学習者が Ctrl+S で上書きを選んだら書き、印を取り直して自動保存を続ける
+        second.run("file.save", serde_json::json!({})).unwrap();
+        assert_eq!(read(&book).sheets[0].value(CellRef::new(0, 1)), Value::Number(5.0));
+        assert_eq!(second.autosave_block(uid(&second)), None);
+        set(&mut second, "C1", "7");
+        second.flush_autosave().unwrap();
+        assert_eq!(read(&book).sheets[0].value(CellRef::new(0, 2)), Value::Number(7.0));
+        // 自分の書き込みで変わった印は数えない：続けて書ける
+        set(&mut second, "C1", "8");
+        second.flush_autosave().unwrap();
+        assert_eq!(read(&book).sheets[0].value(CellRef::new(0, 2)), Value::Number(8.0));
+    }
+
+    /// 書き込みに失敗したまま変更が残っているときは、何度呼んでも Ok を返さない
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_keeps_flush_failing_until_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("failed-write");
+        let book = dir.join("課題.xlsx");
+        write_book(&book, |_| {});
+        let mut app = started(&[&book]);
+        set(&mut app, "A1", "2");
+        // フォルダーに書けないと、保存の一時ファイルが作れない
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::write(dir.join("probe"), b"").is_ok();
+        if !writable {
+            assert!(app.flush_autosave().is_err());
+            idle(&mut app, 100_000.0);
+            assert!(app.flush_autosave().is_err(), "自動保存で書けなかったあとも Ok にならない");
+        }
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.flush_autosave().unwrap();
+        assert_eq!(a1(&book), Value::Number(2.0));
     }
 
     #[test]

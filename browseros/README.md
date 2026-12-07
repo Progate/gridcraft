@@ -41,7 +41,10 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   for `@progate/browser-sheet`: `SheetApp::set_autosave_default(true)` turns it on by default (a choice the user
   made with the switch wins), and `SheetApp::flush_autosave()` writes what is waiting at once, before an exercise
   is judged, or says why it can't (`Err` with the reason to show). Saving a workbook that is not the active one
-  goes through `Session::save_document`.
+  goes through `Session::save_document`. Before writing, AutoSave compares the file's modification time and size with what
+  this process last read or wrote: when another window (another process) changed the file, it doesn't overwrite it,
+  stops AutoSave for that workbook and says so in the status bar (`flush_autosave` returns the same reason); Save
+  (Ctrl+S) overwrites it and AutoSave carries on.
 
 ## Shortcuts the browser keeps
 
