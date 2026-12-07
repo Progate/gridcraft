@@ -42,7 +42,8 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   made with the switch wins), and `SheetApp::flush_autosave()` writes what is waiting at once, before an exercise
   is judged, or says why it can't (`Err` with the reason to show). Saving a workbook that is not the active one
   goes through `Session::save_document`. Before writing, AutoSave compares the file's modification time and size with what
-  this process last read or wrote: when another window (another process) changed the file, it doesn't overwrite it,
+  this process last read or wrote (taken from the opened file before it is read, and from the written file itself;
+  the comparison is made right before the finished file replaces the old one, `Session::save_document_unless_changed`): when another window (another process) changed the file, it doesn't overwrite it,
   stops AutoSave for that workbook and says so in the status bar (`flush_autosave` returns the same reason); Save
   (Ctrl+S) overwrites it and AutoSave carries on.
 

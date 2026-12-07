@@ -231,6 +231,10 @@ pub struct DocState {
     /// [`Session::execute`] reads their values before the command returns, so a reference filled
     /// down or pasted shows its value at once, as a typed one does.
     pub link_reads: Vec<String>,
+    /// `path` のファイルを、このプロセスが最後に読んだ・書いたときの印（更新時刻と大きさ）。
+    /// 自動保存はこれと今のファイルを比べ、ほかのプロセスが書き換えていたら上書きしない
+    /// （[`Session::save_document_unless_changed`]）。読む前・書いた直後のファイルそのものから取る。
+    pub file_stamp: Option<io::FileStamp>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -357,6 +361,7 @@ impl DocState {
             edits: None,
             go_to_recent: vec![],
             link_reads: vec![],
+            file_stamp: None,
         }
     }
     pub fn is_dirty(&self) -> bool {
