@@ -30,6 +30,7 @@ pub fn build_params(d: &Dialog) -> Json {
             }
         }
         "textImport" => return super::text_import::import_params(d),
+        "fromWeb" => return super::web_import::params(d),
         "consolidate" => return super::consolidate::params(d),
         "subtotal" => return super::subtotal::params(d),
         "createTable" => {
@@ -205,7 +206,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "assignAction" => 440.0,
         "zoom" => 220.0,
         "pasteSpecial" => 480.0,
-        "textImport" => 780.0,
+        "textImport" | "fromWeb" => 780.0,
         "documentInspector" => 560.0,
         "textToColumns" => 600.0,
         _ => 380.0,
@@ -244,6 +245,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "goTo" => go_to(app, ui, &mut d, &mut confirm),
                 "zoom" => zoom(ui, &mut d, &mut confirm, &mut open),
                 "textImport" => super::text_import::text_import(app, ui, &mut d, &mut confirm, &mut open),
+                "fromWeb" => super::web_import::from_web(app, ui, &mut d, &mut confirm, &mut open),
                 "documentInspector" => super::document_inspector::document_inspector(app, ui, &mut d, &mut open),
                 "textToColumns" => super::text_to_columns::text_to_columns(app, ui, &mut d, &mut confirm, &mut open),
                 "sort" => sort(app, ui, &mut d, &mut confirm),

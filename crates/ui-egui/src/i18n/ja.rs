@@ -2333,6 +2333,14 @@ pub(super) const AUTOFILTER: &[(&str, &str)] = &[
     ("Replace current", "現在のものを置換"),
     ("Add new step", "新規手順の追加"),
     ("From Text/CSV", "テキストまたは CSV から"),
+    ("From Web", "Web から"),
+    // Data ▸ From Web and its Navigator
+    ("Import a table from a web page", "Web ページの表を取り込みます"),
+    ("Navigator", "ナビゲーター"),
+    ("Select a table to preview it.", "表を選ぶと、プレビューが表示されます。"),
+    ("Connecting…", "接続しています…"),
+    ("This app can't open web pages.", "このアプリでは Web ページを開けません。"),
+    ("The page has no tables.", "このページには表がありません。"),
     // File ▸ Info ▸ Check for Issues
     ("Check for Issues", "問題のチェック"),
     ("Inspect Workbook", "ブックの検査"),
