@@ -70,10 +70,12 @@ pub struct Chrome {
     /// The ArtCraft community (Discord) link in the About dialog. A host that embeds GridCraft
     /// in its own product turns it off.
     pub community_links: bool,
+    /// A mock exam: New, Open, Close, Share and Encrypt with Password are unavailable.
+    pub exam: bool,
 }
 
 impl Default for Chrome {
     fn default() -> Self {
-        Chrome { title_bar: true, file_tab: true, community_links: true }
+        Chrome { title_bar: true, file_tab: true, community_links: true, exam: false }
     }
 }

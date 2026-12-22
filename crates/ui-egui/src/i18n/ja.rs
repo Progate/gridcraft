@@ -2367,6 +2367,7 @@ pub(super) const AUTOFILTER: &[(&str, &str)] = &[
     ("Items found:", "見つかった項目の数:"),
     ("Removed.", "削除しました。"),
     ("Note: some changes cannot be undone.", "注意: 変更によっては、元に戻せないことがあります。"),
+    ("This command isn't available during the exam.", "試験中はこのコマンドを使えません。"),
     // Its column headers' data type menu, in Power Query's wording
     ("Data Type", "データ型"),
     ("Column type|Auto", "自動"),
