@@ -43,6 +43,41 @@ fn takes_keyboard(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response) ->
     true
 }
 
+/// `first` and the text typed after it in the same frame. The editor only takes the keyboard from
+/// the next frame on, so characters typed faster than the frames would otherwise be lost. A key
+/// that edits or ends the entry (Backspace, an arrow, Enter…) stops it: text after that key is not
+/// a plain continuation of what came before.
+fn typed_run(first: String, rest: impl Iterator<Item = egui::Event>) -> String {
+    use egui::Key;
+    let mut typed = first;
+    for ev in rest {
+        match ev {
+            egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) => typed.push_str(&text),
+            egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::PointerButton { .. } => break,
+            egui::Event::Key {
+                key:
+                    Key::Enter
+                    | Key::Tab
+                    | Key::Escape
+                    | Key::Backspace
+                    | Key::Delete
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown,
+                pressed: true,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    typed
+}
+
 /// Keys on a chart sheet, which has no cells: typing over the selected title, F2, Delete and Esc
 /// on it, Ctrl+Page Up/Down to the next sheet, and the file and undo shortcuts (Ctrl+S, Ctrl+Z…).
 /// The cell keys (arrows, fill, formats) have nothing to act on there, as in Excel.
@@ -53,11 +88,12 @@ pub(super) fn chart_sheet_keyboard(app: &mut SheetApp, ctx: &egui::Context, resp
     let events = ctx.input(|i| i.events.clone());
     let shortcut_pressed =
         events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, modifiers: m, .. } if !m.alt && (m.ctrl || m.command)));
-    for ev in events {
+    let mut events = events.into_iter();
+    while let Some(ev) = events.next() {
         match ev {
             egui::Event::Text(text) if !shortcut_pressed && !text.is_empty() && text.chars().all(|c| !c.is_control()) => {
                 if let Some((id, el)) = app.selected_chart_element() {
-                    app.begin_chart_text_edit(id, el, Some(text));
+                    app.begin_chart_text_edit(id, el, Some(typed_run(text, events)));
                     return;
                 }
             }
@@ -100,7 +136,8 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
     // a shortcut ran, that text must not start an edit over what it just did.
     let mut shortcut_ran = false;
-    for ev in events {
+    let mut events = events.into_iter();
+    while let Some(ev) = events.next() {
         match ev {
             egui::Event::Copy => {
                 app.copy_to_clipboard(ctx, "edit.copy");
@@ -119,12 +156,12 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             // Typing with a chart title selected replaces its text, as in Excel.
             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() && app.selected_chart_element().is_some() => {
                 if let Some((id, el)) = app.selected_chart_element() {
-                    app.begin_chart_text_edit(id, el, Some(text));
+                    app.begin_chart_text_edit(id, el, Some(typed_run(text, events)));
                 }
                 return;
             }
             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() => {
-                app.begin_edit(Some(text), false);
+                app.begin_edit(Some(typed_run(text, events)), false);
                 if let Some(ed) = app.editor.as_mut() {
                     ed.caret = ed.text.chars().count();
                 }
