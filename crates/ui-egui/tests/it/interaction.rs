@@ -1764,3 +1764,33 @@ fn typing_a_date_widens_the_column_enough_for_the_font_it_is_drawn_with() {
     assert!(texts.iter().any(|x| x.trim() == want), "{want} drawn in full: {texts:?}");
     assert!(!texts.iter().any(|t| t.starts_with('#')), "no ####: {texts:?}");
 }
+
+/// ブックを開いた直後のように、列の位置を求めたあとで数字の幅が決まっても、セルの文字は
+/// 最初から幅が決まっていたときと同じ位置に描かれる。
+#[test]
+fn cell_text_moves_with_the_columns_when_the_digit_width_becomes_known_later() {
+    let harness = |measure: bool| {
+        let mut s = blank();
+        s.execute("cell.set", json!({"cell": "E3", "input": "marker"})).unwrap();
+        s.execute("selection.set", json!({"cell": "A1"})).unwrap();
+        let mut app = crate::common::app(s);
+        app.measure_digit_width = measure;
+        crate::support::app_harness(app, 4)
+    };
+    let marker_x = |h: &egui_kittest::Harness<'static, SheetApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.job.text.trim() == "marker" => Some(t.pos.x),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let from_the_start = marker_x(&harness(true));
+    let mut later = harness(false);
+    assert!(marker_x(&later) < from_the_start, "the measured digits widen the columns");
+    later.state_mut().measure_digit_width = true;
+    later.run_steps(3);
+    assert_eq!(marker_x(&later), from_the_start);
+}
