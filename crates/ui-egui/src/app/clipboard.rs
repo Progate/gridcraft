@@ -62,6 +62,25 @@ impl SheetApp {
         }
     }
 
+    /// Ctrl+Shift+V: the values of GridCraft's own copy, or the plain text on the system clipboard
+    /// when something else was copied since (its HTML flavour would bring the source's formatting).
+    pub fn paste_values_from_clipboard(&mut self) {
+        let text = self.system_clipboard_text();
+        let copy_is_current = self
+            .session
+            .clipboard
+            .as_ref()
+            .is_some_and(|c| text.is_none() || self.clipboard_text_at_copy == text || Self::same_clipboard_text(Some(&c.text), text.as_deref()));
+        match text {
+            // As with Ctrl+V, a cut that was pasted already isn't pasted again from its text.
+            Some(text) if !copy_is_current && !Self::same_clipboard_text(Some(&text), self.cut_text.as_deref()) => {
+                self.cut_text = None;
+                self.run_or_alert("edit.paste", json!({"text": text}));
+            }
+            _ => self.run_or_alert("edit.pasteSpecial", json!({"what": "values"})),
+        }
+    }
+
     /// Paste a picture from the system clipboard (a screenshot, an image copied in a browser) as
     /// a floating picture whose top-left corner is the active cell, as Excel does.
     pub fn paste_picture(&mut self, image: image::RgbaImage) {
