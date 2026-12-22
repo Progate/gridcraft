@@ -262,6 +262,24 @@ fn characters_typed_faster_than_the_frames_all_reach_the_cell() {
 }
 
 #[test]
+fn clicking_the_name_box_selects_its_text_so_typing_replaces_it() {
+    let mut h = harness(blank());
+    h.state_mut().session.run("selection.set", json!({"cell": "C5"})).unwrap();
+    h.run_steps(2);
+    let at = gridcraft_ui_egui::formula_bar::BarLayout::get(&h.ctx).name_box.left_center() + egui::vec2(30.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    h.input_mut().events.push(Event::Text("E4:E21".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(h.state().session.active().unwrap().selection.current().a1(), "E4:E21");
+}
+
+#[test]
 fn name_box_shows_a_name_defined_on_a_sheet_with_an_apostrophe() {
     // #1458: the quotes of `'Bob''s'!$A$1:$B$2` were taken off without reading `''` as `'`.
     let mut h = harness(blank());
