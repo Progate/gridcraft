@@ -24,6 +24,7 @@ mod command_search;
 mod cond_format_rules;
 mod consolidate;
 mod data;
+mod document_inspector;
 mod error_checking;
 mod evaluate_formula;
 mod find;
@@ -1182,6 +1183,7 @@ impl Dialog {
                 d.result = app.session.run("review.checkAccessibility", json!({})).ok();
                 d
             }
+            "documentInspector" => Dialog::custom("documentInspector", "Document Inspector", json!({})),
             "errorChecking" => {
                 let mut d = Dialog::custom("errorChecking", "Error Checking", json!({}));
                 // Starts at the active cell, as Excel does; a sheet without errors says so.

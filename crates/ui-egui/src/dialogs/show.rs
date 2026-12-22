@@ -206,6 +206,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         "zoom" => 220.0,
         "pasteSpecial" => 480.0,
         "textImport" => 780.0,
+        "documentInspector" => 560.0,
         "textToColumns" => 600.0,
         _ => 380.0,
     };
@@ -243,6 +244,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "goTo" => go_to(app, ui, &mut d, &mut confirm),
                 "zoom" => zoom(ui, &mut d, &mut confirm, &mut open),
                 "textImport" => super::text_import::text_import(app, ui, &mut d, &mut confirm, &mut open),
+                "documentInspector" => super::document_inspector::document_inspector(app, ui, &mut d, &mut open),
                 "textToColumns" => super::text_to_columns::text_to_columns(app, ui, &mut d, &mut confirm, &mut open),
                 "sort" => sort(app, ui, &mut d, &mut confirm),
                 "nameManager" => name_manager(app, ui, &mut d, &mut open),
