@@ -21,6 +21,8 @@ pub enum Shortcut {
     /// Start editing with the current date or time (Ctrl+; and Ctrl+Shift+;).
     Date,
     Time,
+    /// Ctrl+Shift+4: Currency in the workbook region's currency.
+    Currency,
     /// Ctrl+' / Ctrl+Shift+": the formula / value of the cell above, ready to edit.
     FormulaAbove,
     ValueAbove,
@@ -116,7 +118,7 @@ fn lookup_number_formats(ctx: LookupContext) -> Option<Shortcut> {
         Num1 if ctrl && s => number_format("#,##0.00"),
         Num2 if ctrl && s => number_format("h:mm AM/PM"),
         Num3 if ctrl && s => number_format("d-mmm-yy"),
-        Num4 if ctrl && s => number_format("$#,##0.00_);($#,##0.00)"),
+        Num4 if ctrl && s => Shortcut::Currency,
         Num5 if ctrl && s => number_format("0%"),
         Num6 if ctrl && s => number_format("0.00E+00"),
         Num7 if ctrl && s => borders("outside"),
@@ -317,6 +319,14 @@ pub(crate) fn dispatch(app: &mut SheetApp, ctx: &egui::Context, key: Key, physic
             app.grid.ensure_visible = true;
         }
         Shortcut::Dialog(name, params) => app.open_dialog(name, params),
+        Shortcut::Currency => {
+            let japanese = app.session.active().is_some_and(|d| d.wb.region.is_japanese());
+            // Japanese Excel applies the ribbon's Currency (yen, no decimals). Elsewhere this stays en-US
+            // Excel's own dollar code, with bracketed negatives.
+            let params = if japanese { json!({"format": "Currency"}) } else { json!({"code": "$#,##0.00_);($#,##0.00)"}) };
+            app.run_or_alert("home.numberFormat", params);
+            app.grid.ensure_visible = true;
+        }
         Shortcut::Date | Shortcut::Time => {
             let text = app
                 .session
