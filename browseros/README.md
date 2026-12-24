@@ -53,6 +53,10 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   the comparison is made right before the finished file replaces the old one, `Session::save_document_unless_changed`): when another window (another process) changed the file, it doesn't overwrite it,
   stops AutoSave for that workbook and says so in the status bar (`flush_autosave` returns the same reason); Save
   (Ctrl+S) overwrites it and AutoSave carries on.
+- **Right-click menus scroll in a short window** (`menu_frame` in `crates/ui-egui/src/grid/menus.rs`). An exercise shows
+  the sheet in part of a laptop's screen, often lower than the cell menu, whose last items (Remove Hyperlink among
+  them) were drawn below the edge. The cell, row and column menus now scroll with the wheel, and the sheet behind an
+  open menu stays where it is.
 
 ## Shortcuts the browser keeps
 

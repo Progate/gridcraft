@@ -14,9 +14,13 @@ fn harness() -> Harness {
 
 /// `ppp` physical pixels per point: 2 on a Retina display.
 fn harness_at(ppp: f32) -> Harness {
+    harness_sized(egui::vec2(1200.0, 800.0), ppp)
+}
+
+fn harness_sized(size: egui::Vec2, ppp: f32) -> Harness {
     let mut session = Session::new();
     session.new_workbook();
-    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).with_pixels_per_point(ppp).build_ui_state(
+    let mut h = crate::common::builder().with_size(size).with_pixels_per_point(ppp).build_ui_state(
         |ui, app: &mut SheetApp| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -132,4 +136,55 @@ fn a_linked_cell_offers_to_edit_open_and_remove_its_link() {
     assert!(!sh.hyperlinks.contains_key(&CellRef::parse("B2").unwrap()));
     quick_right_click(&mut h, "B2");
     assert!(h.query_by_label("Link…").is_some() && h.query_by_label("Edit Hyperlink…").is_none());
+}
+
+fn wheel_down(h: &mut Harness) {
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        source: egui::MouseWheelSource::Unknown,
+        delta: egui::vec2(0.0, -1000.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(30);
+}
+
+/// In a window shorter than the menu (a laptop with the app in part of the screen), the last items
+/// were drawn below the window's edge, with no way to reach them.
+#[test]
+fn a_menu_taller_than_the_window_scrolls_to_its_last_item() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness_sized(egui::vec2(950.0, 490.0), 1.0);
+    h.state_mut().session.execute("insert.link", serde_json::json!({"cell": "B2", "target": "#Sheet1!D9", "text": "Go"})).unwrap();
+    h.run_steps(2);
+    quick_right_click(&mut h, "B2");
+    let window = h.ctx.content_rect();
+    assert!(!window.contains_rect(h.get_by_label("Remove Hyperlink").rect()), "the menu is taller than the window");
+    let scroll_before = h.state().view().scroll;
+    // The wheel turns right after the click, with the pointer still where it opened the menu.
+    wheel_down(&mut h);
+    assert!(h.state().grid.context_menu.is_some(), "the menu stays open while it scrolls");
+    assert_eq!(h.state().view().scroll, scroll_before, "the sheet behind the menu stays where it is");
+    assert!(window.contains_rect(h.get_by_label("Remove Hyperlink").rect()), "the last item is in the window");
+    h.get_by_label("Remove Hyperlink").click();
+    h.run_steps(4);
+    let sh = h.state().session.active().unwrap().wb.active().unwrap().clone();
+    assert!(!sh.hyperlinks.contains_key(&CellRef::parse("B2").unwrap()));
+}
+
+#[test]
+fn a_header_menu_taller_than_the_window_scrolls_to_its_last_item() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness_sized(egui::vec2(950.0, 330.0), 1.0);
+    let pos = center(&h, "C1") - egui::vec2(0.0, 18.0);
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    button(&mut h, pos, true);
+    button(&mut h, pos, false);
+    h.run_steps(4);
+    assert!(h.state().grid.header_menu.is_some(), "the column menu opens");
+    let window = h.ctx.content_rect();
+    let last = |h: &Harness| h.get_all_by_label("Group").map(|n| n.rect()).any(|r| window.contains_rect(r));
+    assert!(!last(&h), "the menu is taller than the window");
+    wheel_down(&mut h);
+    assert!(last(&h), "the last item is in the window");
 }
