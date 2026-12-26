@@ -68,6 +68,7 @@ impl SheetApp {
         if !self.measure_digit_width || !self.fonts_ready || self.fonts_rebind || ctx.cumulative_pass_nr() == 0 {
             return;
         }
+        let mut changed = false;
         for d in self.session.documents() {
             let font = &d.wb.styles.get(gridcraft_engine::model::StyleId::DEFAULT).font;
             let mdw = ('0'..='9').map(|c| theme::cell_text_width(ctx, &c.to_string(), font, true)).fold(0.0f32, f32::max);
@@ -76,8 +77,14 @@ impl SheetApp {
             // 数字 8 個が収まらない）
             let mdw = mdw.ceil().max(1.0);
             for sh in &d.wb.sheets {
+                changed |= (sh.digit_width() - f64::from(mdw)).abs() > f64::EPSILON;
                 sh.set_digit_width(mdw);
             }
+        }
+        // 数字の幅はシートを複製せずに変わり、`grid.lines` の弱い参照では気づけないので、ここで捨てる
+        // 捨てないと、文字と罫線が古い列の位置に、見出しが新しい幅に描かれてずれる
+        if changed {
+            self.grid.lines = None;
         }
     }
 
