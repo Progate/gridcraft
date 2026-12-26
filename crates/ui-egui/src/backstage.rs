@@ -174,6 +174,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     // Esc inside a text field leaves the field; it closes the view only from outside one.
     let typing = bs.text_edit_focused;
+    if app.chrome.exam && matches!(bs.page, Page::Home | Page::New | Page::Open) {
+        bs.page = Page::Info;
+    }
     let t = Tokens::get(&ctx);
     let lang = app.ui.language;
     let mut out = Outcome::default();
@@ -208,6 +211,9 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
             }
             ui.add_space(10.0);
             for page in [Page::Home, Page::New, Page::Open] {
+                if app.chrome.exam {
+                    break;
+                }
                 if nav_item(ui, page.icon(), lang.tr(page.label()), bs.page == page, nav_text, nav_sel).clicked() {
                     out.page = Some(page);
                 }
@@ -224,7 +230,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                     out.page = Some(page);
                 }
             }
-            if nav_item(ui, Icon::Close, lang.tr("Close"), false, nav_text, nav_sel).clicked() {
+            if !app.chrome.exam && nav_item(ui, Icon::Close, lang.tr("Close"), false, nav_text, nav_sel).clicked() {
                 // A cell still being edited is part of the workbook; Close keeps the unsaved prompt.
                 if app.commit_edit(0, 0, false, false) {
                     app.run_or_alert("file.close", json!({}));
@@ -644,7 +650,7 @@ fn protect_menu(app: &mut SheetApp, ui: &mut Ui) {
         app.run_or_alert("file.alwaysOpenReadOnly", json!({"on": ro}));
         ui.close();
     }
-    if ui.button(lang.tr("Encrypt with Password")).clicked() {
+    if ui.add_enabled(!app.chrome.exam, egui::Button::new(lang.tr("Encrypt with Password"))).clicked() {
         app.open_dialog("encryptPassword", json!({}));
         ui.close();
     }

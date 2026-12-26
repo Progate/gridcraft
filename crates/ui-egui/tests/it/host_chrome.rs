@@ -63,3 +63,36 @@ fn turning_the_file_tab_off_closes_an_open_backstage() {
     h.run_steps(3);
     assert!(h.state().backstage.is_none(), "and closes when the host turns the File tab off");
 }
+
+#[test]
+fn during_an_exam_other_workbooks_cannot_be_opened_and_the_file_cannot_be_closed() {
+    let mut h = harness(Chrome { exam: true, ..Chrome::default() });
+    let documents = h.state().session.documents().len();
+    for id in ["file.new", "file.open", "file.close", "file.encrypt", "window.close"] {
+        h.state_mut().message = None;
+        h.state_mut().run_or_alert(id, serde_json::json!({}));
+        assert!(h.state().message.is_some(), "{id} says it isn't available");
+        assert_eq!(h.state().session.documents().len(), documents, "{id} does nothing");
+    }
+    h.state_mut().message = None;
+    h.state_mut().open_backstage(Page::Home);
+    h.run_steps(3);
+    assert_eq!(h.state().backstage.as_ref().map(|b| b.page), Some(Page::Info), "File opens on Info");
+    for label in ["New", "Open", "Close"] {
+        assert!(h.query_by_label(label).is_none(), "no {label} in the File menu");
+    }
+}
+
+#[test]
+fn during_an_exam_the_open_and_new_shortcuts_do_nothing() {
+    let mut h = harness(Chrome { exam: true, ..Chrome::default() });
+    let documents = h.state().session.documents().len();
+    for key in [egui::Key::N, egui::Key::O, egui::Key::W] {
+        h.state_mut().message = None;
+        h.key_press_modifiers(egui::Modifiers::COMMAND, key);
+        h.run_steps(3);
+        assert_eq!(h.state().session.documents().len(), documents, "{key:?}");
+        assert!(h.state().backstage.is_none(), "{key:?} opens no file list");
+        assert!(h.state().message.is_some(), "{key:?} says why");
+    }
+}

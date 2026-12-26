@@ -122,6 +122,10 @@ impl SheetApp {
     }
 
     pub fn run_or_alert(&mut self, id: &str, params: Json) {
+        if self.chrome.exam && matches!(id, "file.new" | "file.open" | "file.close" | "file.encrypt" | "window.close") {
+            self.message = Some((crate::app_name().into(), self.ui.language.tr("This command isn't available during the exam.").into()));
+            return;
+        }
         // A menu/shortcut opens the settings first; the Print page's button submits explicitly.
         if id == "file.print" {
             if self.services.print_native.is_some() {

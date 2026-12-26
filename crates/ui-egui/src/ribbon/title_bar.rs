@@ -147,7 +147,8 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
                 if __k.clicked() {
                     app.open_dialog("commandSearch", json!({}));
                 }
-                let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
+                let share =
+                    ui.add_enabled_ui(!app.chrome.exam, |ui| small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true)).inner;
                 egui::Popup::menu(&share).show(|ui| {
                     if ui.button(crate::i18n::current(ui.ctx()).tr("Export as PDF…")).clicked() {
                         app.run_or_alert("file.exportPdf", json!({}));
