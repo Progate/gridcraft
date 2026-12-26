@@ -55,8 +55,8 @@ This branch builds GridCraft for [BrowserOS](https://github.com/Progate/packages
   (Ctrl+S) overwrites it and AutoSave carries on.
 - **Right-click menus scroll in a short window** (`menu_frame` in `crates/ui-egui/src/grid/menus.rs`). An exercise shows
   the sheet in part of a laptop's screen, often lower than the cell menu, whose last items (Remove Hyperlink among
-  them) were drawn below the edge. The cell, row and column menus now scroll with the wheel, and the sheet behind an
-  open menu stays where it is.
+  them) were drawn below the edge. The cell, row and column menus now scroll with the wheel, each opening at its first
+  item, and the sheet behind an open menu stays where it is.
 
 ## Shortcuts the browser keeps
 
