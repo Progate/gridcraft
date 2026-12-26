@@ -188,3 +188,51 @@ fn a_header_menu_taller_than_the_window_scrolls_to_its_last_item() {
     wheel_down(&mut h);
     assert!(last(&h), "the last item is in the window");
 }
+
+/// The menu scrolled to its last item and closed; the next one, on the same cell or another, starts
+/// at its first item again.
+#[test]
+fn a_reopened_menu_starts_at_its_first_item() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness_sized(egui::vec2(950.0, 330.0), 1.0);
+    let window = h.ctx.content_rect();
+    let last_shown = |h: &Harness| window.contains_rect(h.get_by_label("Link…").rect());
+    quick_right_click(&mut h, "B2");
+    assert!(!last_shown(&h), "the menu opens at its first items");
+    for cell in ["B2", "C3"] {
+        wheel_down(&mut h);
+        assert!(last_shown(&h), "the menu scrolls ({cell})");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().grid.context_menu.is_none(), "Escape closes the menu ({cell})");
+        quick_right_click(&mut h, cell);
+        assert!(!last_shown(&h), "the reopened menu starts at the top ({cell})");
+    }
+}
+
+#[test]
+fn a_reopened_header_menu_starts_at_its_first_item() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = harness_sized(egui::vec2(950.0, 330.0), 1.0);
+    let window = h.ctx.content_rect();
+    let open = |h: &mut Harness, cell: &str| {
+        let pos = center(h, cell) - egui::vec2(0.0, 18.0);
+        h.input_mut().events.push(Event::PointerMoved(pos));
+        button(h, pos, true);
+        button(h, pos, false);
+        h.run_steps(4);
+        assert!(h.state().grid.header_menu.is_some(), "the column menu opens ({cell})");
+    };
+    let last_shown = |h: &Harness| h.get_all_by_label("Group").map(|n| n.rect()).any(|r| window.contains_rect(r));
+    open(&mut h, "C1");
+    assert!(!last_shown(&h), "the menu opens at its first items");
+    for cell in ["C1", "D1"] {
+        wheel_down(&mut h);
+        assert!(last_shown(&h), "the menu scrolls ({cell})");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().grid.header_menu.is_none(), "Escape closes the menu ({cell})");
+        open(&mut h, cell);
+        assert!(!last_shown(&h), "the reopened menu starts at the top ({cell})");
+    }
+}

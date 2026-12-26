@@ -317,8 +317,9 @@ fn menu_corner(at: egui::Pos2) -> egui::Pos2 {
 
 /// The frame of a right-click menu, with its items scrolling when the window is shorter than the
 /// menu: egui moves a menu to fit in the window, but one taller than the window kept its last items
-/// below the edge, out of reach.
-fn menu_frame(ui: &mut egui::Ui, add_items: impl FnOnce(&mut egui::Ui)) {
+/// below the edge, out of reach. A menu that just opened (not `was_open`) starts at its first item:
+/// egui keeps the offset the previous one was closed at.
+fn menu_frame(ui: &mut egui::Ui, was_open: bool, add_items: impl FnOnce(&mut egui::Ui)) {
     let mut frame = egui::Frame::popup(ui.style());
     // The padding goes inside the scroll area, which then takes the wheel over the whole menu.
     let padding = std::mem::take(&mut frame.inner_margin);
@@ -326,16 +327,20 @@ fn menu_frame(ui: &mut egui::Ui, add_items: impl FnOnce(&mut egui::Ui)) {
     frame.show(ui, |ui| {
         // An `Area` measures its contents in a default size first, which would cap the menu there.
         ui.set_max_height(room);
-        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| egui::Frame::new().inner_margin(padding).show(ui, add_items));
+        let mut scroll = egui::ScrollArea::vertical().max_height(room);
+        if !was_open {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| egui::Frame::new().inner_margin(padding).show(ui, add_items));
     });
 }
 
 /// Draws and dispatches the cell context menu, including Show Details when offered, clipboard and insert/format actions; closes on Esc or an outside press.
-pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui) {
+pub(super) fn context_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool) {
     let Some(at) = app.grid.context_menu else { return };
     let mut close = false;
     let resp = egui::Area::new(egui::Id::unique("cell_context")).fixed_pos(menu_corner(at)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        menu_frame(ui, |ui| {
+        menu_frame(ui, was_open, |ui| {
             ui.set_min_width(200.0);
             let insert_copied = insert_copied_item(app);
             // On a cell with a link Excel offers to edit, open or remove it (#2120).
@@ -796,7 +801,7 @@ pub(super) fn header_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool)
     let Some((at, rows)) = app.grid.header_menu else { return };
     let mut close = false;
     let response = egui::Area::new(egui::Id::unique("header_menu")).fixed_pos(menu_corner(at)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        menu_frame(ui, |ui| {
+        menu_frame(ui, was_open, |ui| {
             ui.set_min_width(190.0);
             let insert_copied = insert_copied_item(app);
             let mut items: Vec<(&str, &str)> = if rows {
