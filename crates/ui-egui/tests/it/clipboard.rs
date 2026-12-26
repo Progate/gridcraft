@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use egui::accesskit::Role;
-use egui::{Event, Modifiers, OutputCommand, PointerButton};
+use egui::{Event, Key, Modifiers, OutputCommand, PointerButton};
 use egui_kittest::kittest::Queryable as _;
 use gridcraft_engine::Session;
 use gridcraft_engine::core::{CellRef, Value};
@@ -233,6 +233,36 @@ fn ribbon_paste_pastes_the_system_clipboard_like_cmd_v() {
     h.run_steps(2);
     let sh = h.state().session.active().unwrap().wb.active().unwrap();
     assert_eq!(sh.cell(CellRef::parse("B12").unwrap()).unwrap().formula.as_ref().unwrap().text, "C11*2");
+}
+
+#[test]
+fn ctrl_shift_v_pastes_values_or_the_newer_text_of_the_system_clipboard() {
+    let ctrl_shift_v = |h: &mut Harness| {
+        let modifiers = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::Key { key: Key::V, physical_key: Some(Key::V), pressed, repeat: false, modifiers });
+        }
+        h.run_steps(2);
+    };
+    let (clipboard, services) = system_clipboard("older text");
+    let mut h = harness(services);
+    h.state_mut().run("cell.set", json!({"cell": "A3", "input": "=1+2"})).unwrap();
+    h.state_mut().run("home.bold", json!({"range": "A3"})).unwrap();
+    h.state_mut().run("edit.copy", json!({"range": "A3"})).unwrap();
+    h.state_mut().run("selection.set", json!({"cell": "D4"})).unwrap();
+    ctrl_shift_v(&mut h);
+    assert_eq!(value_at(&h, "D4"), Some(Value::number(3.0)));
+    let d = h.state().session.active().unwrap();
+    let sh = d.wb.active().unwrap();
+    assert!(sh.cell(CellRef::parse("D4").unwrap()).unwrap().formula.is_none(), "the value, not the formula");
+    assert!(!d.wb.styles.get(sh.style_id(CellRef::parse("D4").unwrap())).font.bold, "the format stays behind");
+
+    // Something copied elsewhere since then wins over GridCraft's copy.
+    clipboard.borrow_mut().0 = "newer text".into();
+    h.state_mut().run("selection.set", json!({"cell": "D5"})).unwrap();
+    ctrl_shift_v(&mut h);
+    assert_eq!(value_at(&h, "D5"), Some(Value::from("newer text")));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
 }
 
 #[test]

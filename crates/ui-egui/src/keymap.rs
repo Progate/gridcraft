@@ -37,6 +37,8 @@ pub enum Shortcut {
     ContextMenu,
     /// Alt+Down: the active cell's drop-down list.
     DropDown,
+    /// Ctrl+Shift+V: Paste Values.
+    PasteValues,
     /// Ctrl+Alt+= / Ctrl+Alt+-: zoom in / out.
     Zoom(i32),
     /// Ctrl+Alt+Shift+P: edit the active cell as Python code (Python mode).
@@ -66,6 +68,11 @@ fn borders(preset: &str) -> Shortcut {
 /// even when Shift types punctuation with it (Ctrl+Shift+7 is the outline border wherever `'` is).
 pub fn lookup(key: Key, physical: Option<Key>, m: Modifiers, mac: bool) -> Option<Shortcut> {
     use Key::*;
+    // On a Japanese keyboard ` is Shift+@, on the key where a US keyboard has `[`: there Ctrl+Shift+@ is
+    // the Ctrl+` of Show Formulas, not Ctrl+Shift+[.
+    if key == Backtick && physical == Some(OpenBracket) && m.ctrl && !m.alt && m.shift {
+        return Some(run("formulas.showFormulas"));
+    }
     let navigation = matches!(key, ArrowLeft | ArrowRight | ArrowUp | ArrowDown | PageUp | PageDown | Home | End | Insert | Delete);
     let digit = matches!(physical, Some(Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9));
     let character = matches!(key, Colon | Semicolon | Plus | Quote) && !digit;
@@ -195,6 +202,7 @@ fn lookup_platform_letters(ctx: LookupContext) -> Option<Shortcut> {
         K if cmd && s && mac => run("data.group"),
         J if cmd && s && mac => run("data.ungroup"),
         P if cmd && !s => run("file.print"),
+        V if cmd && s => Shortcut::PasteValues,
         Period if cmd && s => run("home.increaseFontSize"),
         Comma if cmd && s => run("home.decreaseFontSize"),
         Space if cmd && s => run("edit.selectAll"),
@@ -317,6 +325,10 @@ pub(crate) fn dispatch(app: &mut SheetApp, ctx: &egui::Context, key: Key, physic
             app.grid.ensure_visible = true;
         }
         Shortcut::Dialog(name, params) => app.open_dialog(name, params),
+        Shortcut::PasteValues => {
+            app.paste_values_from_clipboard();
+            app.grid.ensure_visible = true;
+        }
         Shortcut::Date | Shortcut::Time => {
             let text = app
                 .session

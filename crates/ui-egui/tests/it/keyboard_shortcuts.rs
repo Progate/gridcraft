@@ -418,3 +418,15 @@ fn ctrl_t_and_ctrl_l_open_create_table_on_the_current_region_and_ok_makes_the_ta
         assert_eq!(h.state().session.active().unwrap().wb.active().unwrap().tables.len(), 1, "Ctrl+{k:?} then Enter");
     }
 }
+
+#[test]
+fn ctrl_shift_at_on_a_japanese_keyboard_shows_formulas() {
+    let show = Some(Shortcut::Run("formulas.showFormulas", json!({})));
+    assert_eq!(lookup(Key::Backtick, Some(Key::OpenBracket), CTRL_SHIFT, false), show);
+    // A US keyboard keeps Ctrl+Shift+[ and Ctrl+Shift+`.
+    assert_eq!(
+        lookup(Key::OpenBracket, Some(Key::OpenBracket), CTRL_SHIFT, false),
+        Some(Shortcut::Run("formulas.selectPrecedents", json!({"all": true})))
+    );
+    assert_eq!(lookup(Key::Backtick, Some(Key::Backtick), CTRL_SHIFT, false), Some(Shortcut::Run("home.numberFormat", json!({"format": "General"}))));
+}
