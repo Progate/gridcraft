@@ -19,6 +19,7 @@ mod data;
 mod objects;
 mod scripts;
 mod text_import;
+mod web_import;
 mod window;
 
 pub(crate) use cells::is_checkbox_cell;
@@ -236,6 +237,16 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             from_csv
         ),
+        cmd!(
+            "data.fromWeb",
+            "From Web",
+            ["Data", "Get & Transform Data"],
+            None,
+            "{url?} → asks for the page's address; {html, table?: index} → loads that table of the page into a new sheet as a table",
+            has_doc,
+            web_import::from_web
+        ),
+        cmd!(query "data.webTables", "Web Page Tables", [], None, "{html} → [{name, rows: [[text]]}]", has_doc, web_import::web_tables),
         cmd!(
             query "data.textPreview",
             "From Text/CSV Preview",

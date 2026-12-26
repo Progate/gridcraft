@@ -42,6 +42,7 @@ mod spelling;
 mod subtotal;
 mod text_import;
 mod text_to_columns;
+mod web_import;
 mod zoom;
 
 use analysis::toolpak_defaults;
@@ -1181,6 +1182,11 @@ impl Dialog {
             "accessibility" => {
                 let mut d = Dialog::custom("accessibility", "Accessibility", json!({}));
                 d.result = app.session.run("review.checkAccessibility", json!({})).ok();
+                d
+            }
+            "fromWeb" => {
+                let mut d = Dialog::custom("fromWeb", "From Web", json!({"url": p("url").as_str().unwrap_or_default()}));
+                d.command = Some("data.fromWeb");
                 d
             }
             "documentInspector" => Dialog::custom("documentInspector", "Document Inspector", json!({})),

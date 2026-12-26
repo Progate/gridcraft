@@ -144,6 +144,7 @@ mod ui_clock;
 mod undo_while_grouping;
 mod validation_alert;
 mod validation_input_message;
+mod web_import_dialog;
 mod wheel_zoom;
 mod whole_line_shortcuts;
 mod widgets;
