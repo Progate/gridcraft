@@ -223,6 +223,63 @@ fn name_box_enter_goes_to_the_typed_cell_not_the_one_below() {
 }
 
 #[test]
+fn enter_after_fast_typing_in_the_same_frame_commits_only_what_came_before_it() {
+    let mut h = harness(blank());
+    click_cell(&mut h, "B2");
+    let enter = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([Event::Text("a".into()), Event::Text("b".into()), enter(true), enter(false)]);
+    h.run_steps(3);
+    assert_eq!(value(&h, "B2"), Value::text("ab"));
+}
+
+/// Fast typing: `frames` holds the characters that arrive together in each frame.
+fn typed_fast(frames: &[&str]) -> Value {
+    let mut h = harness(blank());
+    click_cell(&mut h, "B2");
+    for chars in frames {
+        for c in chars.chars() {
+            let k = Key::from_name(&c.to_ascii_uppercase().to_string());
+            if let Some(k) = k {
+                h.input_mut().events.push(Event::Key { key: k, physical_key: Some(k), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            h.input_mut().events.push(Event::Text(c.into()));
+            if let Some(k) = k {
+                h.input_mut().events.push(Event::Key { key: k, physical_key: Some(k), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+            }
+        }
+        h.step();
+    }
+    h.run_steps(2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    value(&h, "B2")
+}
+
+#[test]
+fn characters_typed_faster_than_the_frames_all_reach_the_cell() {
+    for frames in [&["abcdef"][..], &["a", "b", "c", "d", "e", "f"], &["ab", "", "cd", "ef"], &["a", "bcd", "ef"]] {
+        assert_eq!(typed_fast(frames), Value::text("abcdef"), "{frames:?}");
+    }
+}
+
+#[test]
+fn clicking_the_name_box_selects_its_text_so_typing_replaces_it() {
+    let mut h = harness(blank());
+    h.state_mut().session.run("selection.set", json!({"cell": "C5"})).unwrap();
+    h.run_steps(2);
+    let at = gridcraft_ui_egui::formula_bar::BarLayout::get(&h.ctx).name_box.left_center() + egui::vec2(30.0, 0.0);
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    h.input_mut().events.push(Event::Text("E4:E21".into()));
+    h.run_steps(2);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(h.state().session.active().unwrap().selection.current().a1(), "E4:E21");
+}
+
+#[test]
 fn name_box_shows_a_name_defined_on_a_sheet_with_an_apostrophe() {
     // #1458: the quotes of `'Bob''s'!$A$1:$B$2` were taken off without reading `''` as `'`.
     let mut h = harness(blank());

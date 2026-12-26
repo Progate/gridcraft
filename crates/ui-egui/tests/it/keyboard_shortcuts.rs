@@ -41,6 +41,17 @@ const CTRL: Modifiers = Modifiers { alt: false, ctrl: true, shift: false, mac_cm
 const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..CTRL };
 
 #[test]
+fn ctrl_shift_4_is_yen_without_decimals_in_the_japanese_region() {
+    let mut h = harness(book("A1:B2"));
+    h.state_mut().session.set_region(gridcraft_engine::core::region::lookup("ja-JP"));
+    key(&mut h, Key::Num4, CTRL_SHIFT);
+    let by_shortcut = style(&h, "B2").num_fmt;
+    h.state_mut().run("home.numberFormat", json!({"range": "C3", "format": "Currency"})).unwrap();
+    assert_eq!(by_shortcut, style(&h, "C3").num_fmt, "the shortcut and the ribbon agree");
+    assert!(by_shortcut.as_str().contains('¥') && !by_shortcut.as_str().contains('.'));
+}
+
+#[test]
 fn ctrl_shift_symbols_apply_number_formats_and_borders() {
     let mut h = harness(book("A1:B2"));
     key(&mut h, Key::Num4, CTRL_SHIFT);

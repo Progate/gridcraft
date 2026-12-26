@@ -391,11 +391,14 @@ fn name_box(app: &mut SheetApp, ui: &mut egui::Ui, t: &Tokens) -> Rect {
     // The box has no visible label of its own: screen readers and the strict accessibility check
     // need a name (egui 0.37 makes unnamed text inputs a test failure).
     let accessible_name = app.ui.language.tr("Name Box").to_string();
-    let resp = child
-        .add(TextEdit::singleline(&mut text).id(id).frame(egui::Frame::NONE).font(theme::ui_font(13.0)).desired_width(96.0))
-        .accessible_name(accessible_name);
+    let out = TextEdit::singleline(&mut text).id(id).frame(egui::Frame::NONE).font(theme::ui_font(13.0)).desired_width(96.0).show(&mut child);
+    let resp = out.response.response.accessible_name(accessible_name);
     if resp.gained_focus() {
         app.name_box = Some(shown.clone());
+        // Typing replaces the reference, as in Excel, whether the box was clicked or reached by keyboard.
+        let mut state = out.state;
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+        state.store(ui.ctx(), id);
     }
     if resp.changed() {
         app.name_box = Some(text.clone());
