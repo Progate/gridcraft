@@ -718,6 +718,26 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
             }
         });
     });
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        let button = square_button(ui, Icon::Search, &format!("{} ▾", lang.tr("Check for Issues")));
+        egui::Popup::menu(&button).show(|ui| {
+            if ui.button(lang.tr("Inspect Document")).clicked() {
+                app.open_dialog("documentInspector", json!({}));
+                ui.close();
+            }
+            if ui.button(lang.tr("Check Accessibility")).clicked() {
+                app.open_dialog("accessibility", json!({}));
+                ui.close();
+            }
+        });
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new(lang.tr("Inspect Workbook")).font(theme::ui_bold(13.5)).color(t.text));
+            dim(ui, lang.tr("Before publishing this file, check whether it contains comments, personal information or hidden content."));
+        });
+    });
     ui.add_space(22.0);
     section(ui, lang, "Properties");
     egui::Grid::new("backstage_props").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
